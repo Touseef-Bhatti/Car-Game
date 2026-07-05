@@ -1,6 +1,9 @@
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
+#if UNITY_EDITOR
+using UnityEditor.SceneManagement;
+#endif
 
 [ExecuteAlways]
 [DisallowMultipleComponent]
@@ -11,55 +14,158 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     public static float FinishDisplacementMetres { get; private set; } = 2630f;
 
     private const string GeneratedRootName = "Generated Driving City";
+    private const string ManualBoundaryRootName =
+        "Manual Road Safety Boundaries";
+    private const string IntersectionOneRoadClosedBoardName =
+        "Road Closed Board After Intersection 1";
+    private const string RoadClosedBoardConesName =
+        "Colored Cones In Front";
     private const float RoadY = 0.08f;
     private const float RoadThickness = 0.12f;
+    // Wide enough for two divided roads, including their outside boundaries.
+    private const float RoadOverlapClearance = 34f;
+    private const float SharedJunctionAllowance = 135f;
+    private const float RoadEndGap = 10f;
     private const float EndpointApproachLength = 100f;
     private const float EndpointBranchLength = 100f;
+    private const int CurrentRoadTopologyVersion = 2;
+    private const float ExistingCurveBranchProgress = 0.60f;
+    private const float NewBranchStraightLength = 500f;
+    private const float OppositeCurveStraightLength = 300f;
+    private const float FlyoverClearance = 14f;
 
     [SerializeField] private int mapSeed = 74026;
+    [SerializeField, HideInInspector] private int generatedRoadTopologyVersion;
+    [Header("Editable road generation")]
+    [SerializeField, Min(1f)] private float mainRoadWidth = 14f;
+    [SerializeField, Min(0.1f)] private float roadWidthMultiplier = 1.35f;
+    [SerializeField, Min(0.05f)] private float roadBoundaryWidth = 0.65f;
+    [SerializeField, Min(0.05f)] private float roadBoundaryHeight = 1.15f;
+    [SerializeField, Min(1f)] private float curvedRoadEntryDistance = 100f;
+    [SerializeField, Min(1f)] private float curvedRoadLengthAlongMain = 420f;
+    [SerializeField] private float curvedRoadSideOffset = 115f;
+    [Header("Construction props (Assets/3dObjects)")]
+    [SerializeField] private GameObject trafficConePrefab;
+    [SerializeField] private GameObject roadClosedSignPrefab;
+    [Header("Bot traffic")]
+    [SerializeField] private GameObject[] rickshawPrefabs;
+    [SerializeField] private GameObject jeepPrefab;
+    [Header("Sky")]
+    [SerializeField] private Material[] skyboxes;
 
     private readonly List<Material> generatedMaterials = new List<Material>();
     private readonly List<Vector3[]> generatedMainRoutes = new List<Vector3[]>();
     private readonly List<Vector3> generatedIntersectionPoints = new List<Vector3>();
     private Transform generatedRoot;
+    private int manualBoundarySequence;
+    private bool keepExistingManualBoundaryLayout;
+    private float[,] nextTrafficSpawnDistance;
 
     private Material asphalt;
     private Material fadedAsphalt;
     private Material roadWhite;
     private Material roadYellow;
     private Material concrete;
+    private Material roadBoundary;
     private Material startGreen;
     private Material finishRed;
     private Material darkGlass;
 
     private void OnEnable()
     {
+        if (Application.isPlaying)
+        {
+            SelectRandomSkybox();
+            ChooseRandomFinish();
+            generatedRoot = transform.Find(GeneratedRootName);
+            if (generatedRoot == null)
+            {
+                // Keep the game playable even if the generated hierarchy was
+                // not saved in the scene. Boundary generation is disabled, so
+                // this fallback cannot replace the user's manual boundaries.
+                RebuildCity();
+                generatedRoot = transform.Find(GeneratedRootName);
+            }
+            return;
+        }
+
+        // Generate once in Edit Mode. After the hierarchy has been saved, it
+        // becomes the authoritative city and all manual transform edits stay.
+        ChooseRandomFinish();
+        PreserveExistingRoadSafetyBoundaries();
+        ApplyPermanentBoundaryOverrides();
+        generatedRoot = transform.Find(GeneratedRootName);
+        if (generatedRoot != null)
+        {
+            if (generatedRoadTopologyVersion != CurrentRoadTopologyVersion)
+            {
+                DestroyGeneratedCity();
+                DestroyManualRoadSafetyBoundaries();
+                generatedRoadTopologyVersion = CurrentRoadTopologyVersion;
+                RebuildCity();
+                return;
+            }
+
+            EnsureManualRoadSafetyBoundaries();
+            EnsureIntersectionOneRoadClosedBoard();
+            return;
+        }
+
         RebuildCity();
     }
 
-    private void OnDestroy()
+    private void SelectRandomSkybox()
     {
-        DestroyGeneratedCity();
-        DestroyMaterials();
+        if (skyboxes == null || skyboxes.Length == 0)
+        {
+            return;
+        }
+
+        Material selectedSkybox = skyboxes[Random.Range(0, skyboxes.Length)];
+        if (selectedSkybox != null)
+        {
+            RenderSettings.skybox = selectedSkybox;
+            DynamicGI.UpdateEnvironment();
+        }
     }
 
-    [ContextMenu("Rebuild Driving City")]
+    [ContextMenu("Rebuild Driving City (replaces manual edits)")]
     public void RebuildCity()
     {
+        if (Application.isPlaying
+            && transform.Find(GeneratedRootName) != null)
+        {
+            Debug.LogWarning(
+                "The existing driving city will not be replaced during Play Mode.",
+                this);
+            return;
+        }
+
         DestroyGeneratedCity();
         DestroyMaterials();
         generatedMainRoutes.Clear();
         generatedIntersectionPoints.Clear();
+        generatedRoadTopologyVersion = CurrentRoadTopologyVersion;
         ChooseRandomFinish();
         CreateMaterials();
 
         var rootObject = new GameObject(GeneratedRootName);
-        rootObject.hideFlags = HideFlags.DontSaveInEditor;
         generatedRoot = rootObject.transform;
         generatedRoot.SetParent(transform, false);
 
+        PrepareManualBoundaryGeneration();
         Transform roads = CreateGroup("Road Network");
         BuildRoadNetwork(roads);
+        ResetTrafficSpawnSpacing();
+
+        Transform botTraffic = CreateGroup("20 Rickshaw Bots");
+        BuildRickshawTraffic(botTraffic);
+
+        Transform jeepTraffic = CreateGroup("20 Jeep Bots");
+        BuildJeepTraffic(jeepTraffic);
+
+        Transform constructionProps = CreateGroup("Random Construction Props");
+        BuildRandomConstructionProps(constructionProps);
 
         Transform intersections = CreateGroup("Intersections");
         BuildIntersections(intersections);
@@ -69,62 +175,610 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
 
         Transform buildings = CreateGroup("20 Building Designs");
         BuildBuildings(buildings);
+
+#if UNITY_EDITOR
+        if (!Application.isPlaying && gameObject.scene.IsValid())
+        {
+            EditorSceneManager.MarkSceneDirty(gameObject.scene);
+        }
+#endif
     }
 
     private void BuildRoadNetwork(Transform parent)
     {
-        BuildEndpointRoads(parent);
-
-        float[][] routeOffsets =
+        Vector3 forward = GetRaceDirection();
+        Vector3 left = new Vector3(-forward.z, 0f, forward.x);
+        Vector3 right = -left;
+        Vector3 curvedRoadEntry = StartPosition + forward * curvedRoadEntryDistance;
+        Vector3 curvedRoadExit =
+            curvedRoadEntry + forward * curvedRoadLengthAlongMain;
+        Vector3 rightSideStraightStart =
+            curvedRoadExit + forward * 180f + right * 150f;
+        Vector3 flyoverConnection =
+            rightSideStraightStart + forward * (OppositeCurveStraightLength * 0.62f);
+        Vector3 rightSideStraightEnd =
+            rightSideStraightStart + forward * OppositeCurveStraightLength;
+        Vector3 oppositeCurveRejoin =
+            curvedRoadExit
+            + forward * (180f + OppositeCurveStraightLength + 320f);
+        Vector3[] startToFinishRoad =
         {
-            new[] { -60f, 90f, -110f, 80f, -40f },
-            new[] { -180f, -300f, -240f, -120f, -60f },
-            new[] { 160f, 320f, 260f, 140f, 80f },
-            new[] { -350f, -520f, -400f, -260f, -100f },
-            new[] { 330f, 540f, 440f, 250f, 120f },
-            new[] { -120f, 260f, -350f, 300f, -180f },
-            new[] { 220f, -240f, 360f, -280f, 160f },
-            new[] { -520f, -340f, 80f, 420f, 220f },
-            new[] { 520f, 360f, -100f, -430f, -220f },
-            new[] { -420f, 180f, 480f, -180f, 300f }
+            StartPosition,
+            curvedRoadEntry,
+            curvedRoadExit,
+            oppositeCurveRejoin,
+            FinishPosition
         };
+        Vector3[] originalCurvedRoad = BuildShallowCurvedConnector(
+            curvedRoadEntry,
+            curvedRoadExit,
+            forward,
+            left);
+        int branchJunctionIndex;
+        Vector3[] curvedRoad = InsertPointAtProgress(
+            originalCurvedRoad,
+            ExistingCurveBranchProgress,
+            out branchJunctionIndex);
+        Vector3 branchJunction = curvedRoad[branchJunctionIndex];
+        Vector3 branchDirection =
+            GetDirectionAtProgress(curvedRoad, ExistingCurveBranchProgress);
+        Vector3 branchStraightEnd =
+            branchJunction + branchDirection * NewBranchStraightLength;
 
-        string[] routeNames =
+        Vector3[] outwardCurve = SampleCubicBezier(
+            curvedRoadExit,
+            curvedRoadExit + forward * 90f,
+            rightSideStraightStart - forward * 90f,
+            rightSideStraightStart,
+            8);
+        Vector3[] oppositeCurve = SampleCubicBezier(
+            rightSideStraightEnd,
+            rightSideStraightEnd + forward * 110f,
+            oppositeCurveRejoin - forward * 140f + right * 48f,
+            oppositeCurveRejoin,
+            12);
+        Vector3[] rightSideExtension = CombinePaths(
+            outwardCurve,
+            new[]
+            {
+                rightSideStraightStart,
+                flyoverConnection,
+                rightSideStraightEnd
+            },
+            oppositeCurve);
+        int flyoverConnectionIndex = FindClosestPointIndex(
+            rightSideExtension,
+            flyoverConnection);
+        Vector3[] branchStraight =
         {
-            "Main Road 01 - S Bend",
-            "Main Road 02 - West Arc",
-            "Main Road 03 - East Boulevard",
-            "Main Road 04 - Outer West",
-            "Main Road 05 - Outer East",
-            "Main Road 06 - Winding Market Road",
-            "Main Road 07 - Switchback Avenue",
-            "Main Road 08 - North West Loop",
-            "Main Road 09 - Cross City Curve",
-            "Main Road 10 - Final Boulevard"
+            branchJunction,
+            branchStraightEnd
         };
+        Vector3[] flyover = BuildFlyoverPath(
+            branchStraightEnd,
+            branchDirection,
+            flyoverConnection,
+            forward);
+        Vector3[] flyoverRoute = CombinePaths(branchStraight, flyover);
 
-        for (int routeIndex = 0; routeIndex < routeOffsets.Length; routeIndex++)
+        generatedMainRoutes.Add(startToFinishRoad);
+        generatedMainRoutes.Add(curvedRoad);
+        generatedMainRoutes.Add(rightSideExtension);
+        generatedMainRoutes.Add(flyoverRoute);
+        CreateUndividedRoad(
+            "Start to Finish Road",
+            startToFinishRoad,
+            mainRoadWidth,
+            parent,
+            new HashSet<int> { 1, 2, 3 });
+        CreateUndividedRoad(
+            "100m C-Shaped Two-Way Road",
+            curvedRoad,
+            mainRoadWidth,
+            parent,
+            new HashSet<int> { branchJunctionIndex });
+        CreateUndividedRoad(
+            "Right-Side 300m Straight and Opposite Curve",
+            rightSideExtension,
+            mainRoadWidth,
+            parent,
+            new HashSet<int> { flyoverConnectionIndex });
+        CreateUndividedRoad(
+            "60 Percent Branch - 500m Straight",
+            branchStraight,
+            mainRoadWidth,
+            parent);
+        CreateFlyoverRoad(
+            "Flyover to Right-Side Curved Road",
+            flyover,
+            mainRoadWidth,
+            parent);
+
+        generatedIntersectionPoints.Add(curvedRoadEntry);
+        generatedIntersectionPoints.Add(curvedRoadExit);
+        generatedIntersectionPoints.Add(branchJunction);
+        generatedIntersectionPoints.Add(flyoverConnection);
+        generatedIntersectionPoints.Add(oppositeCurveRejoin);
+    }
+
+    private Vector3[] BuildShallowCurvedConnector(
+        Vector3 entry,
+        Vector3 exit,
+        Vector3 forward,
+        Vector3 side)
+    {
+        const int segmentCount = 16;
+        Vector3 firstControl =
+            entry + forward * 105f + side * curvedRoadSideOffset;
+        Vector3 secondControl =
+            exit - forward * 105f + side * curvedRoadSideOffset;
+        var points = new Vector3[segmentCount + 1];
+
+        for (int i = 0; i <= segmentCount; i++)
         {
-            Vector3[] controls = BuildCurvedRouteControls(routeIndex, routeOffsets[routeIndex]);
-            Vector3[] curvedRoute = SampleCatmullRomPath(controls, 6);
-            generatedMainRoutes.Add(curvedRoute);
-
-            if (routeIndex == 2 || routeIndex == 6 || routeIndex == 9)
-            {
-                CreateDividedRoad(routeNames[routeIndex], curvedRoute, parent);
-            }
-            else
-            {
-                CreateUndividedRoad(
-                    routeNames[routeIndex],
-                    curvedRoute,
-                    13f + routeIndex % 3,
-                    parent);
-            }
+            float t = i / (float)segmentCount;
+            float inverseT = 1f - t;
+            points[i] =
+                inverseT * inverseT * inverseT * entry
+                + 3f * inverseT * inverseT * t * firstControl
+                + 3f * inverseT * t * t * secondControl
+                + t * t * t * exit;
+            points[i].y = 0f;
         }
 
-        BuildMeasuredConnectorStreets(parent);
-        BuildBlockedRoadDetours(parent);
+        return points;
+    }
+
+    private static Vector3[] InsertPointAtProgress(
+        Vector3[] path,
+        float progress,
+        out int insertedIndex)
+    {
+        float targetDistance = CalculatePathLength(path) * Mathf.Clamp01(progress);
+        float travelled = 0f;
+        var points = new List<Vector3>(path.Length + 1) { path[0] };
+
+        for (int i = 0; i < path.Length - 1; i++)
+        {
+            Vector3 start = path[i];
+            Vector3 end = path[i + 1];
+            float segmentLength = Vector3.Distance(start, end);
+            if (travelled + segmentLength >= targetDistance)
+            {
+                float segmentProgress =
+                    (targetDistance - travelled) / Mathf.Max(segmentLength, 0.001f);
+                Vector3 junction = Vector3.Lerp(start, end, segmentProgress);
+                if (Vector3.Distance(points[points.Count - 1], junction) > 0.05f)
+                {
+                    points.Add(junction);
+                }
+                insertedIndex = points.Count - 1;
+                if (Vector3.Distance(junction, end) > 0.05f)
+                {
+                    points.Add(end);
+                }
+                for (int remainder = i + 2; remainder < path.Length; remainder++)
+                {
+                    points.Add(path[remainder]);
+                }
+                return points.ToArray();
+            }
+
+            points.Add(end);
+            travelled += segmentLength;
+        }
+
+        insertedIndex = points.Count - 1;
+        return points.ToArray();
+    }
+
+    private static Vector3[] SampleCubicBezier(
+        Vector3 start,
+        Vector3 firstControl,
+        Vector3 secondControl,
+        Vector3 end,
+        int segmentCount)
+    {
+        var points = new Vector3[segmentCount + 1];
+        for (int i = 0; i <= segmentCount; i++)
+        {
+            float t = i / (float)segmentCount;
+            float inverseT = 1f - t;
+            points[i] =
+                inverseT * inverseT * inverseT * start
+                + 3f * inverseT * inverseT * t * firstControl
+                + 3f * inverseT * t * t * secondControl
+                + t * t * t * end;
+        }
+        return points;
+    }
+
+    private static Vector3[] CombinePaths(params Vector3[][] paths)
+    {
+        var combined = new List<Vector3>();
+        for (int pathIndex = 0; pathIndex < paths.Length; pathIndex++)
+        {
+            Vector3[] path = paths[pathIndex];
+            for (int pointIndex = 0; pointIndex < path.Length; pointIndex++)
+            {
+                Vector3 point = path[pointIndex];
+                if (combined.Count == 0
+                    || Vector3.Distance(combined[combined.Count - 1], point) > 0.05f)
+                {
+                    combined.Add(point);
+                }
+            }
+        }
+        return combined.ToArray();
+    }
+
+    private static int FindClosestPointIndex(Vector3[] path, Vector3 point)
+    {
+        int closestIndex = 0;
+        float closestDistance = float.MaxValue;
+        for (int i = 0; i < path.Length; i++)
+        {
+            float distance = (path[i] - point).sqrMagnitude;
+            if (distance < closestDistance)
+            {
+                closestDistance = distance;
+                closestIndex = i;
+            }
+        }
+        return closestIndex;
+    }
+
+    private static Vector3[] BuildFlyoverPath(
+        Vector3 start,
+        Vector3 startDirection,
+        Vector3 connection,
+        Vector3 connectionDirection)
+    {
+        Vector3[] horizontalPath = SampleCubicBezier(
+            start,
+            start + startDirection.normalized * 115f,
+            connection - connectionDirection.normalized * 115f,
+            connection,
+            16);
+        for (int i = 0; i < horizontalPath.Length; i++)
+        {
+            float progress = i / (float)(horizontalPath.Length - 1);
+            horizontalPath[i].y =
+                Mathf.Sin(progress * Mathf.PI) * FlyoverClearance;
+        }
+        return horizontalPath;
+    }
+
+    private void BuildRickshawTraffic(Transform parent)
+    {
+        if (rickshawPrefabs == null || rickshawPrefabs.Length == 0)
+        {
+            return;
+        }
+
+        const int botCount = 20;
+        const float trafficLaneOffset = 3.35f;
+        var random = new System.Random(mapSeed + 4821);
+        int colourVariantCount = Mathf.Min(5, rickshawPrefabs.Length);
+        int[] colourAssignments = new int[botCount];
+        for (int i = 0; i < botCount; i++)
+        {
+            colourAssignments[i] = i % colourVariantCount;
+        }
+        for (int i = colourAssignments.Length - 1; i > 0; i--)
+        {
+            int swapIndex = random.Next(0, i + 1);
+            (colourAssignments[i], colourAssignments[swapIndex]) =
+                (colourAssignments[swapIndex], colourAssignments[i]);
+        }
+
+        for (int botIndex = 0; botIndex < botCount; botIndex++)
+        {
+            int colourIndex = colourAssignments[botIndex];
+            GameObject prefab = rickshawPrefabs[colourIndex % rickshawPrefabs.Length];
+            if (prefab == null)
+            {
+                continue;
+            }
+
+            bool drivesTowardsFinish = botIndex % 2 == 0;
+            int preferredRoute = (botIndex / 2) % generatedMainRoutes.Count;
+            float startingProgress = GetSpacedTrafficProgress(
+                preferredRoute,
+                drivesTowardsFinish,
+                random,
+                out int assignedRouteIndex);
+            Vector3[] assignedRoute = generatedMainRoutes[assignedRouteIndex];
+            float laneOffset = drivesTowardsFinish
+                ? trafficLaneOffset
+                : -trafficLaneOffset;
+            laneOffset += ((float)random.NextDouble() - 0.5f) * 0.35f;
+            float speedKph = 40f + (float)random.NextDouble() * 40f;
+
+            GameObject botObject = Instantiate(prefab, parent);
+            botObject.name = "Rickshaw Bot "
+                             + (botIndex + 1).ToString("00")
+                             + " - "
+                             + speedKph.ToString("0")
+                             + " kmh";
+            RickshawBotController controller =
+                botObject.GetComponent<RickshawBotController>();
+            if (controller == null)
+            {
+                controller = botObject.AddComponent<RickshawBotController>();
+            }
+            controller.Initialize(
+                assignedRoute,
+                startingProgress,
+                laneOffset,
+                speedKph,
+                drivesTowardsFinish,
+                mapSeed + botIndex * 97,
+                675f);
+        }
+    }
+
+    private void BuildJeepTraffic(Transform parent)
+    {
+        if (jeepPrefab == null)
+        {
+            return;
+        }
+
+        const int botCount = 20;
+        const float trafficLaneOffset = 3.2f;
+        var random = new System.Random(mapSeed + 8167);
+
+        for (int botIndex = 0; botIndex < botCount; botIndex++)
+        {
+            bool drivesTowardsFinish = botIndex % 2 == 0;
+            int preferredRoute =
+                (botIndex / 2 + 1) % generatedMainRoutes.Count;
+            float startingProgress = GetSpacedTrafficProgress(
+                preferredRoute,
+                drivesTowardsFinish,
+                random,
+                out int assignedRouteIndex);
+            Vector3[] assignedRoute = generatedMainRoutes[assignedRouteIndex];
+            float laneOffset = drivesTowardsFinish
+                ? trafficLaneOffset
+                : -trafficLaneOffset;
+            laneOffset += ((float)random.NextDouble() - 0.5f) * 0.28f;
+            float speedKph = 80f + (float)random.NextDouble() * 60f;
+
+            var botObject = new GameObject(
+                "Jeep Bot "
+                + (botIndex + 1).ToString("00")
+                + " - "
+                + speedKph.ToString("0")
+                + " kmh");
+            botObject.transform.SetParent(parent, false);
+
+            GameObject model = Instantiate(jeepPrefab, botObject.transform);
+            model.name = "Jeep Renegade Visual";
+            PrepareTrafficVehicleModel(model.transform, botObject.transform, 4.45f);
+
+            RickshawBotController controller =
+                botObject.AddComponent<RickshawBotController>();
+            controller.Initialize(
+                assignedRoute,
+                startingProgress,
+                laneOffset,
+                speedKph,
+                drivesTowardsFinish,
+                mapSeed + 11000 + botIndex * 131,
+                1450f);
+        }
+    }
+
+    private void ResetTrafficSpawnSpacing()
+    {
+        nextTrafficSpawnDistance =
+            new float[Mathf.Max(generatedMainRoutes.Count, 1), 2];
+        for (int routeIndex = 0;
+             routeIndex < generatedMainRoutes.Count;
+             routeIndex++)
+        {
+            nextTrafficSpawnDistance[routeIndex, 0] = 35f;
+            nextTrafficSpawnDistance[routeIndex, 1] = 35f;
+        }
+    }
+
+    private float GetSpacedTrafficProgress(
+        int preferredRoute,
+        bool drivesTowardsFinish,
+        System.Random random,
+        out int assignedRouteIndex)
+    {
+        if (nextTrafficSpawnDistance == null)
+        {
+            ResetTrafficSpawnSpacing();
+        }
+
+        int directionIndex = drivesTowardsFinish ? 0 : 1;
+        for (int attempt = 0;
+             attempt < generatedMainRoutes.Count;
+             attempt++)
+        {
+            int routeIndex =
+                (preferredRoute + attempt) % generatedMainRoutes.Count;
+            float routeLength =
+                CalculatePathLength(generatedMainRoutes[routeIndex]);
+            float spawnDistance =
+                nextTrafficSpawnDistance[routeIndex, directionIndex];
+            if (spawnDistance > routeLength - 25f)
+            {
+                continue;
+            }
+
+            // Every following vehicle in this lane starts 50-100 metres away.
+            nextTrafficSpawnDistance[routeIndex, directionIndex] +=
+                50f + (float)random.NextDouble() * 50f;
+            assignedRouteIndex = routeIndex;
+            float progress = spawnDistance / Mathf.Max(routeLength, 1f);
+            return drivesTowardsFinish
+                ? Mathf.Clamp01(progress)
+                : Mathf.Clamp01(1f - progress);
+        }
+
+        // The long main route has ample room for overflow from the short
+        // curved road while preserving the requested spacing.
+        assignedRouteIndex = 0;
+        float fallbackLength =
+            CalculatePathLength(generatedMainRoutes[assignedRouteIndex]);
+        float fallbackDistance =
+            nextTrafficSpawnDistance[assignedRouteIndex, directionIndex];
+        nextTrafficSpawnDistance[assignedRouteIndex, directionIndex] +=
+            50f + (float)random.NextDouble() * 50f;
+        float fallbackProgress =
+            Mathf.Repeat(fallbackDistance, Mathf.Max(fallbackLength - 50f, 1f))
+            / Mathf.Max(fallbackLength, 1f);
+        return drivesTowardsFinish
+            ? fallbackProgress
+            : 1f - fallbackProgress;
+    }
+
+    private static void PrepareTrafficVehicleModel(
+        Transform model,
+        Transform vehicleRoot,
+        float targetLength)
+    {
+        model.localPosition = Vector3.zero;
+        model.localRotation = Quaternion.identity;
+        model.localScale = Vector3.one;
+        foreach (Camera importedCamera in model.GetComponentsInChildren<Camera>(true))
+        {
+            importedCamera.enabled = false;
+        }
+        foreach (Light importedLight in model.GetComponentsInChildren<Light>(true))
+        {
+            importedLight.enabled = false;
+        }
+
+        Bounds bounds = CalculateRendererBounds(model);
+        if (bounds.size.x > bounds.size.z)
+        {
+            model.localRotation = Quaternion.Euler(0f, 90f, 0f);
+            bounds = CalculateRendererBounds(model);
+        }
+
+        float scale = targetLength / Mathf.Max(bounds.size.z, 0.01f);
+        model.localScale *= scale;
+        bounds = CalculateRendererBounds(model);
+
+        Vector3 localCentre = vehicleRoot.InverseTransformPoint(bounds.center);
+        float localBottom = vehicleRoot.InverseTransformPoint(
+            new Vector3(bounds.center.x, bounds.min.y, bounds.center.z)).y;
+        model.localPosition += new Vector3(
+            -localCentre.x,
+            -localBottom,
+            -localCentre.z);
+    }
+
+    private static Bounds CalculateRendererBounds(Transform root)
+    {
+        Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+        if (renderers.Length == 0)
+        {
+            return new Bounds(root.position, Vector3.one);
+        }
+
+        Bounds bounds = renderers[0].bounds;
+        for (int i = 1; i < renderers.Length; i++)
+        {
+            bounds.Encapsulate(renderers[i].bounds);
+        }
+        return bounds;
+    }
+
+    private Vector3[] TrimRouteBeforeOverlap(Vector3[] proposedRoute, out bool endedBeforeOverlap)
+    {
+        endedBeforeOverlap = false;
+        if (generatedMainRoutes.Count == 0 || proposedRoute.Length < 2)
+        {
+            return proposedRoute;
+        }
+
+        float totalLength = CalculatePathLength(proposedRoute);
+        float travelled = 0f;
+        var acceptedPoints = new List<Vector3> { proposedRoute[0] };
+
+        for (int segmentIndex = 0; segmentIndex < proposedRoute.Length - 1; segmentIndex++)
+        {
+            Vector3 start = proposedRoute[segmentIndex];
+            Vector3 end = proposedRoute[segmentIndex + 1];
+            float segmentLength = Vector3.Distance(start, end);
+            float hitProgress = -1f;
+
+            const int samplesPerSegment = 14;
+            for (int sample = 1; sample <= samplesPerSegment; sample++)
+            {
+                float t = sample / (float)samplesPerSegment;
+                float distanceAlongRoute = travelled + segmentLength * t;
+                if (distanceAlongRoute <= SharedJunctionAllowance
+                    || totalLength - distanceAlongRoute <= SharedJunctionAllowance)
+                {
+                    continue;
+                }
+
+                Vector3 samplePoint = Vector3.Lerp(start, end, t);
+                if (DistanceToExistingRoutes(samplePoint) < RoadOverlapClearance)
+                {
+                    hitProgress = t;
+                    break;
+                }
+            }
+
+            if (hitProgress >= 0f)
+            {
+                float safeDistanceOnSegment = Mathf.Max(0f, segmentLength * hitProgress - RoadEndGap);
+                Vector3 safeEnd = start + (end - start).normalized * safeDistanceOnSegment;
+                if (Vector3.Distance(acceptedPoints[acceptedPoints.Count - 1], safeEnd) > 1f)
+                {
+                    acceptedPoints.Add(safeEnd);
+                }
+
+                endedBeforeOverlap = acceptedPoints.Count >= 2;
+                return endedBeforeOverlap ? acceptedPoints.ToArray() : proposedRoute;
+            }
+
+            acceptedPoints.Add(end);
+            travelled += segmentLength;
+        }
+
+        return proposedRoute;
+    }
+
+    private float DistanceToExistingRoutes(Vector3 point)
+    {
+        float bestDistance = float.MaxValue;
+        for (int routeIndex = 0; routeIndex < generatedMainRoutes.Count; routeIndex++)
+        {
+            Vector3[] route = generatedMainRoutes[routeIndex];
+            for (int segmentIndex = 0; segmentIndex < route.Length - 1; segmentIndex++)
+            {
+                bestDistance = Mathf.Min(
+                    bestDistance,
+                    DistancePointToSegmentXZ(point, route[segmentIndex], route[segmentIndex + 1]));
+            }
+        }
+        return bestDistance;
+    }
+
+    private static float DistancePointToSegmentXZ(Vector3 point, Vector3 start, Vector3 end)
+    {
+        Vector2 point2D = new Vector2(point.x, point.z);
+        Vector2 start2D = new Vector2(start.x, start.z);
+        Vector2 end2D = new Vector2(end.x, end.z);
+        Vector2 segment = end2D - start2D;
+        float lengthSquared = segment.sqrMagnitude;
+        if (lengthSquared < 0.0001f)
+        {
+            return Vector2.Distance(point2D, start2D);
+        }
+
+        float t = Mathf.Clamp01(Vector2.Dot(point2D - start2D, segment) / lengthSquared);
+        return Vector2.Distance(point2D, start2D + segment * t);
     }
 
     private void BuildEndpointRoads(Transform parent)
@@ -468,8 +1122,14 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             Mathf.Clamp(point.z, -2400f, 2400f));
     }
 
-    private void CreateUndividedRoad(string roadName, Vector3[] points, float width, Transform parent)
+    private void CreateUndividedRoad(
+        string roadName,
+        Vector3[] points,
+        float width,
+        Transform parent,
+        HashSet<int> openBoundaryAtPointIndices = null)
     {
+        width *= roadWidthMultiplier;
         Transform road = CreateGroup(roadName, parent);
 
         for (int i = 0; i < points.Length - 1; i++)
@@ -478,6 +1138,21 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             Vector3 end = points[i + 1];
             CreateRoadSegment(start, end, width, asphalt, road);
             CreateEdgeLines(start, end, width, road);
+            CreateRoadBoundaries(
+                start,
+                end,
+                width,
+                road,
+                i == 0
+                    || (openBoundaryAtPointIndices != null
+                        && openBoundaryAtPointIndices.Contains(i))
+                    ? 12f
+                    : 0f,
+                i == points.Length - 2
+                    || (openBoundaryAtPointIndices != null
+                        && openBoundaryAtPointIndices.Contains(i + 1))
+                    ? 12f
+                    : 0f);
             CreateDashedLine(start, end, 0f, roadYellow, road, 8f, 18f);
             if (i % 8 == 4)
             {
@@ -486,11 +1161,201 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         }
     }
 
+    private void CreateFlyoverRoad(
+        string roadName,
+        Vector3[] points,
+        float width,
+        Transform parent)
+    {
+        width *= roadWidthMultiplier;
+        Transform road = CreateGroup(roadName, parent);
+
+        for (int i = 0; i < points.Length - 1; i++)
+        {
+            Vector3 start = points[i];
+            Vector3 end = points[i + 1];
+            CreateElevatedRoadSegment(start, end, width, road);
+            CreateElevatedRoadLines(start, end, width, road);
+            CreateElevatedRoadBoundaries(
+                start,
+                end,
+                width,
+                road,
+                i == 0 ? 12f : 0f,
+                i == points.Length - 2 ? 12f : 0f);
+
+            if (i > 0 && i < points.Length - 2 && i % 2 == 0)
+            {
+                CreateFlyoverSupport(points[i], width, road);
+            }
+        }
+    }
+
+    private void CreateElevatedRoadSegment(
+        Vector3 start,
+        Vector3 end,
+        float width,
+        Transform parent)
+    {
+        Vector3 delta = end - start;
+        Vector3 midpoint =
+            (start + end) * 0.5f + Vector3.up * (RoadY + RoadThickness * 0.5f);
+        GameObject segment = CreateCube(
+            "Flyover Road Segment",
+            midpoint,
+            new Vector3(width, RoadThickness, delta.magnitude + width * 0.6f),
+            asphalt,
+            parent,
+            true);
+        segment.transform.rotation =
+            Quaternion.LookRotation(delta.normalized, Vector3.up);
+    }
+
+    private void CreateElevatedRoadLines(
+        Vector3 start,
+        Vector3 end,
+        float width,
+        Transform parent)
+    {
+        Vector3 direction = (end - start).normalized;
+        Vector3 left =
+            new Vector3(-direction.z, 0f, direction.x).normalized;
+        float edgeOffset = width * 0.5f - 0.45f;
+        CreateElevatedSolidLine(
+            start + left * edgeOffset,
+            end + left * edgeOffset,
+            roadWhite,
+            parent);
+        CreateElevatedSolidLine(
+            start - left * edgeOffset,
+            end - left * edgeOffset,
+            roadWhite,
+            parent);
+
+        float length = Vector3.Distance(start, end);
+        const float dashLength = 8f;
+        const float spacing = 18f;
+        for (float distance = spacing * 0.5f;
+             distance < length - dashLength;
+             distance += spacing)
+        {
+            Vector3 dashStart = start + direction * distance;
+            Vector3 dashEnd = dashStart + direction * dashLength;
+            CreateElevatedSolidLine(
+                dashStart,
+                dashEnd,
+                roadYellow,
+                parent);
+        }
+    }
+
+    private void CreateElevatedSolidLine(
+        Vector3 start,
+        Vector3 end,
+        Material material,
+        Transform parent)
+    {
+        Vector3 delta = end - start;
+        GameObject line = CreateCube(
+            "Flyover Road Line",
+            (start + end) * 0.5f + Vector3.up * (RoadY + 0.16f),
+            new Vector3(0.32f, 0.025f, delta.magnitude),
+            material,
+            parent,
+            false);
+        line.transform.rotation =
+            Quaternion.LookRotation(delta.normalized, Vector3.up);
+    }
+
+    private void CreateElevatedRoadBoundaries(
+        Vector3 start,
+        Vector3 end,
+        float width,
+        Transform parent,
+        float startOpening,
+        float endOpening)
+    {
+        Vector3 direction = (end - start).normalized;
+        Vector3 left =
+            new Vector3(-direction.z, 0f, direction.x).normalized;
+        float offset = width * 0.5f + roadBoundaryWidth * 0.25f;
+        CreateElevatedRoadBoundary(
+            start + left * offset,
+            end + left * offset,
+            parent,
+            startOpening,
+            endOpening);
+        CreateElevatedRoadBoundary(
+            start - left * offset,
+            end - left * offset,
+            parent,
+            startOpening,
+            endOpening);
+    }
+
+    private void CreateElevatedRoadBoundary(
+        Vector3 start,
+        Vector3 end,
+        Transform parent,
+        float startOpening,
+        float endOpening)
+    {
+        Vector3 fullDelta = end - start;
+        Vector3 direction = fullDelta.normalized;
+        float usableLength =
+            fullDelta.magnitude - startOpening - endOpening;
+        if (usableLength <= 0.5f)
+        {
+            return;
+        }
+
+        Vector3 boundaryStart = start + direction * startOpening;
+        Vector3 boundaryEnd = end - direction * endOpening;
+        Vector3 delta = boundaryEnd - boundaryStart;
+        GameObject boundary = CreateCube(
+            "Flyover Safety Boundary",
+            (boundaryStart + boundaryEnd) * 0.5f
+                + Vector3.up * (RoadY + roadBoundaryHeight * 0.5f),
+            new Vector3(
+                roadBoundaryWidth,
+                roadBoundaryHeight,
+                delta.magnitude + 0.8f),
+            roadBoundary,
+            parent,
+            true);
+        boundary.transform.rotation =
+            Quaternion.LookRotation(delta.normalized, Vector3.up);
+    }
+
+    private void CreateFlyoverSupport(
+        Vector3 deckPoint,
+        float roadWidth,
+        Transform parent)
+    {
+        float supportHeight = deckPoint.y;
+        if (supportHeight < 2.5f)
+        {
+            return;
+        }
+
+        CreateCube(
+            "Flyover Support",
+            new Vector3(deckPoint.x, supportHeight * 0.5f, deckPoint.z),
+            new Vector3(
+                Mathf.Min(roadWidth * 0.62f, 10f),
+                supportHeight,
+                2.2f),
+            concrete,
+            parent,
+            true);
+    }
+
     private void CreateDividedRoad(string roadName, Vector3[] points, Transform parent)
     {
-        const float carriagewayWidth = 11f;
-        const float medianWidth = 4f;
-        const float carriagewayOffset = 7.5f;
+        const float carriagewayWidth = 14.5f;
+        const float medianWidth = 4.5f;
+        const float carriagewayOffset = 9.5f;
+        const float outsideEdgeOffset = 16.75f;
         Transform road = CreateGroup(roadName, parent);
 
         for (int i = 0; i < points.Length - 1; i++)
@@ -531,8 +1396,22 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
                 8f,
                 18f);
 
-            CreateSolidLine(start + left * 12.4f, end + left * 12.4f, roadWhite, road);
-            CreateSolidLine(start - left * 12.4f, end - left * 12.4f, roadWhite, road);
+            CreateSolidLine(start + left * 16.2f, end + left * 16.2f, roadWhite, road);
+            CreateSolidLine(start - left * 16.2f, end - left * 16.2f, roadWhite, road);
+            float startOpening = i == 0 ? 12f : 0f;
+            float endOpening = i == points.Length - 2 ? 12f : 0f;
+            CreateRoadBoundary(
+                start + left * outsideEdgeOffset,
+                end + left * outsideEdgeOffset,
+                road,
+                startOpening,
+                endOpening);
+            CreateRoadBoundary(
+                start - left * outsideEdgeOffset,
+                end - left * outsideEdgeOffset,
+                road,
+                startOpening,
+                endOpening);
 
             // Left-hand traffic: forward traffic occupies the left carriageway,
             // while return traffic occupies its own left side in reverse.
@@ -552,12 +1431,227 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
 
     private void CreateShortcutRoad(string roadName, Vector3[] points, Transform parent)
     {
+        const float shortcutWidth = 10.8f;
         Transform road = CreateGroup(roadName, parent);
         for (int i = 0; i < points.Length - 1; i++)
         {
-            CreateRoadSegment(points[i], points[i + 1], 8f, fadedAsphalt, road);
-            CreateEdgeLines(points[i], points[i + 1], 8f, roadWhite, road, 0.15f);
+            CreateRoadSegment(points[i], points[i + 1], shortcutWidth, fadedAsphalt, road);
+            CreateEdgeLines(points[i], points[i + 1], shortcutWidth, roadWhite, road, 0.15f);
+            CreateRoadBoundaries(
+                points[i],
+                points[i + 1],
+                shortcutWidth,
+                road,
+                i == 0 ? 12f : 0f,
+                i == points.Length - 2 ? 12f : 0f);
         }
+    }
+
+    private void CreateRoadBoundaries(
+        Vector3 start,
+        Vector3 end,
+        float roadWidth,
+        Transform parent,
+        float startOpening = 0f,
+        float endOpening = 0f)
+    {
+        Vector3 direction = (end - start).normalized;
+        Vector3 left = new Vector3(-direction.z, 0f, direction.x);
+        float offset = roadWidth * 0.5f + roadBoundaryWidth * 0.25f;
+        CreateRoadBoundary(start + left * offset, end + left * offset, parent, startOpening, endOpening);
+        CreateRoadBoundary(start - left * offset, end - left * offset, parent, startOpening, endOpening);
+    }
+
+    private void CreateRoadBoundary(
+        Vector3 start,
+        Vector3 end,
+        Transform parent,
+        float startOpening = 0f,
+        float endOpening = 0f)
+    {
+        int boundaryIndex = manualBoundarySequence++;
+        int boundaryNumber = boundaryIndex + 1;
+        if (boundaryNumber == 10
+            || boundaryNumber == 35
+            || boundaryNumber == 42)
+        {
+            return;
+        }
+
+        if (keepExistingManualBoundaryLayout)
+        {
+            return;
+        }
+
+        Vector3 fullDelta = end - start;
+        Vector3 direction = fullDelta.normalized;
+        float usableLength = fullDelta.magnitude - startOpening - endOpening;
+        if (usableLength <= 0.5f)
+        {
+            return;
+        }
+
+        Transform manualRoot = GetOrCreateManualBoundaryRoot();
+        string boundaryName =
+            "Road Safety Boundary " + boundaryNumber.ToString("000");
+        if (manualRoot.Find(boundaryName) != null)
+        {
+            return;
+        }
+
+        Vector3 boundaryStart = start + direction * startOpening;
+        Vector3 boundaryEnd = end - direction * endOpening;
+        Vector3 delta = boundaryEnd - boundaryStart;
+        Vector3 centre = (boundaryStart + boundaryEnd) * 0.5f;
+        centre.y = RoadY + roadBoundaryHeight * 0.5f;
+
+        GameObject boundary = CreateCube(
+            boundaryName,
+            centre,
+            new Vector3(
+                roadBoundaryWidth,
+                roadBoundaryHeight,
+                boundaryNumber == 3
+                    ? 366.7999f
+                    : boundaryNumber == 6
+                        ? 700.8f
+                        : boundaryNumber == 88
+                            ? 300.8f
+                            : delta.magnitude + 0.8f),
+            roadBoundary,
+            manualRoot,
+            true);
+        boundary.transform.rotation =
+            Quaternion.LookRotation(delta.normalized, Vector3.up);
+    }
+
+    private void CreateRoadEndClosure(
+        string roadName,
+        Vector3[] path,
+        float roadWidth,
+        Transform parent)
+    {
+        if (path.Length < 2)
+        {
+            return;
+        }
+
+        Vector3 end = path[path.Length - 1];
+        Vector3 direction = (end - path[path.Length - 2]).normalized;
+        GameObject closure = CreateCube(
+            roadName + " - End Before Overlap",
+            end + Vector3.up * (roadBoundaryHeight * 0.5f + RoadY),
+            new Vector3(roadWidth + roadBoundaryWidth, roadBoundaryHeight, roadBoundaryWidth),
+            roadBoundary,
+            parent,
+            true);
+        closure.transform.rotation = Quaternion.LookRotation(direction, Vector3.up);
+    }
+
+    private void BuildRandomConstructionProps(Transform parent)
+    {
+        GameObject conePrefab = trafficConePrefab != null
+            ? trafficConePrefab
+            : Resources.Load<GameObject>("roadcone");
+        GameObject signPrefab = roadClosedSignPrefab != null
+            ? roadClosedSignPrefab
+            : Resources.Load<GameObject>("RoadClosed");
+
+        if (conePrefab == null && signPrefab == null)
+        {
+            return;
+        }
+
+        var random = new System.Random(mapSeed + 1907);
+        for (int routeIndex = 0; routeIndex < generatedMainRoutes.Count; routeIndex++)
+        {
+            Vector3[] route = generatedMainRoutes[routeIndex];
+            int clusterCount = 2 + random.Next(0, 2);
+            bool dividedRoad = routeIndex == 2 || routeIndex == 6 || routeIndex == 9;
+            float roadHalfWidth = dividedRoad
+                ? 15.8f
+                : (13f + routeIndex % 3) * roadWidthMultiplier * 0.5f;
+
+            for (int clusterIndex = 0; clusterIndex < clusterCount; clusterIndex++)
+            {
+                float progress = 0.12f + (float)random.NextDouble() * 0.76f;
+                Vector3 centre = GetPointAtProgress(route, progress);
+                Vector3 direction = GetDirectionAtProgress(route, progress);
+                Vector3 left = new Vector3(-direction.z, 0f, direction.x);
+                float side = random.Next(0, 2) == 0 ? -1f : 1f;
+                int coneCount = 3 + random.Next(0, 3);
+
+                if (conePrefab != null)
+                {
+                    for (int coneIndex = 0; coneIndex < coneCount; coneIndex++)
+                    {
+                        float longitudinalOffset = (coneIndex - (coneCount - 1) * 0.5f) * 3.1f;
+                        float taper = coneIndex * 0.45f;
+                        Vector3 conePosition = centre
+                                               + direction * longitudinalOffset
+                                               + left * side * (roadHalfWidth - 2.2f - taper);
+                        PlaceConstructionModel(
+                            conePrefab,
+                            "Traffic Cone",
+                            conePosition,
+                            Quaternion.Euler(0f, (float)random.NextDouble() * 360f, 0f),
+                            1.05f,
+                            parent);
+                    }
+                }
+
+                if (signPrefab != null && (clusterIndex == 0 || random.NextDouble() > 0.45))
+                {
+                    Vector3 signPosition = centre
+                                           - direction * (coneCount * 1.8f + 2f)
+                                           + left * side * (roadHalfWidth - 1.6f);
+                    Quaternion signRotation = Quaternion.LookRotation(-direction, Vector3.up);
+                    PlaceConstructionModel(
+                        signPrefab,
+                        "Road Closed Construction Sign",
+                        signPosition,
+                        signRotation,
+                        2.25f,
+                        parent);
+                }
+            }
+        }
+    }
+
+    private static void PlaceConstructionModel(
+        GameObject prefab,
+        string objectName,
+        Vector3 groundPosition,
+        Quaternion rotation,
+        float targetHeight,
+        Transform parent)
+    {
+        GameObject instance = Instantiate(prefab, parent);
+        instance.name = objectName;
+        instance.transform.position = groundPosition;
+        instance.transform.rotation = rotation;
+
+        Renderer[] renderers = instance.GetComponentsInChildren<Renderer>();
+        if (renderers.Length == 0)
+        {
+            return;
+        }
+
+        Bounds bounds = renderers[0].bounds;
+        for (int i = 1; i < renderers.Length; i++)
+        {
+            bounds.Encapsulate(renderers[i].bounds);
+        }
+
+        float scale = targetHeight / Mathf.Max(bounds.size.y, 0.001f);
+        instance.transform.localScale *= scale;
+
+        bounds = renderers[0].bounds;
+        for (int i = 1; i < renderers.Length; i++)
+        {
+            bounds.Encapsulate(renderers[i].bounds);
+        }
+        instance.transform.position += Vector3.up * (RoadY + RoadThickness - bounds.min.y);
     }
 
     private void CreateRoadSegment(
@@ -706,7 +1800,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             CreateCube(
                 "Intersection " + (i + 1),
                 position,
-                new Vector3(24f, 0.10f, 24f),
+                new Vector3(32f, 0.10f, 32f),
                 asphalt,
                 parent,
                 true);
@@ -719,9 +1813,347 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
                     new Vector3(1.1f, 0.025f, 4f),
                     roadWhite,
                     parent,
-                    false);
+                false);
             }
         }
+
+        if (generatedIntersectionPoints.Count > 0)
+        {
+            CreateIntersectionOneRoadClosedBoard(
+                generatedIntersectionPoints[0],
+                parent);
+        }
+    }
+
+    private void EnsureIntersectionOneRoadClosedBoard()
+    {
+        Transform intersections = generatedRoot.Find("Intersections");
+        if (intersections == null)
+        {
+            intersections = CreateGroup("Intersections", generatedRoot);
+        }
+        Transform existingBoard =
+            intersections.Find(IntersectionOneRoadClosedBoardName);
+        if (existingBoard != null)
+        {
+            bool changed = EnsureRoadClosedBoardCones(existingBoard);
+            changed |= EnsureRoadClosedBoardSolidPhysics(existingBoard);
+            if (changed)
+            {
+#if UNITY_EDITOR
+                if (gameObject.scene.IsValid())
+                {
+                    EditorSceneManager.MarkSceneDirty(gameObject.scene);
+                }
+#endif
+            }
+            return;
+        }
+
+        Vector3 intersectionOne =
+            StartPosition + GetRaceDirection() * curvedRoadEntryDistance;
+        CreateIntersectionOneRoadClosedBoard(intersectionOne, intersections);
+
+#if UNITY_EDITOR
+        if (gameObject.scene.IsValid())
+        {
+            EditorSceneManager.MarkSceneDirty(gameObject.scene);
+        }
+#endif
+    }
+
+    private void CreateIntersectionOneRoadClosedBoard(
+        Vector3 intersectionPosition,
+        Transform parent)
+    {
+        Vector3 roadDirection = GetRaceDirection();
+        Transform board = CreateGroup(
+            IntersectionOneRoadClosedBoardName,
+            parent);
+        board.position = intersectionPosition + roadDirection * 24f;
+        board.rotation = Quaternion.LookRotation(roadDirection, Vector3.up);
+
+        Material boardRed = CreateMaterial(
+            "Road Closed Board Red",
+            new Color(0.82f, 0.035f, 0.025f),
+            0.2f);
+        Material boardYellow = CreateMaterial(
+            "Road Closed Board Yellow",
+            new Color(1f, 0.68f, 0.02f),
+            0.15f);
+        Material boardWhite = CreateMaterial(
+            "Road Closed Board White",
+            new Color(0.96f, 0.96f, 0.92f),
+            0.12f);
+
+        GameObject panel = CreateCube(
+            "Red Road Closed Panel",
+            Vector3.zero,
+            new Vector3(11f, 2.8f, 0.42f),
+            boardRed,
+            board,
+            true,
+            true);
+        panel.transform.localPosition = new Vector3(0f, 3.15f, 0f);
+
+        for (int side = -1; side <= 1; side += 2)
+        {
+            GameObject post = CreateCube(
+                "Yellow Support Post",
+                Vector3.zero,
+                new Vector3(0.32f, 2.1f, 0.32f),
+                boardYellow,
+                board,
+                true,
+                true);
+            post.transform.localPosition = new Vector3(side * 4.35f, 1.2f, 0f);
+
+            GameObject foot = CreateCube(
+                "Yellow Support Foot",
+                Vector3.zero,
+                new Vector3(2.1f, 0.24f, 0.8f),
+                boardYellow,
+                board,
+                true,
+                true);
+            foot.transform.localPosition = new Vector3(side * 4.35f, 0.16f, 0f);
+        }
+
+        CreateBoardBorderPiece(
+            new Vector3(0f, 4.37f, -0.23f),
+            new Vector3(10.3f, 0.14f, 0.06f),
+            boardWhite,
+            board);
+        CreateBoardBorderPiece(
+            new Vector3(0f, 1.93f, -0.23f),
+            new Vector3(10.3f, 0.14f, 0.06f),
+            boardWhite,
+            board);
+        CreateBoardBorderPiece(
+            new Vector3(-5.08f, 3.15f, -0.23f),
+            new Vector3(0.14f, 2.55f, 0.06f),
+            boardWhite,
+            board);
+        CreateBoardBorderPiece(
+            new Vector3(5.08f, 3.15f, -0.23f),
+            new Vector3(0.14f, 2.55f, 0.06f),
+            boardWhite,
+            board);
+
+        GameObject textObject = new GameObject("ROAD CLOSED Text");
+        textObject.transform.SetParent(board, false);
+        textObject.transform.localPosition = new Vector3(0f, 3.15f, -0.25f);
+        TextMesh text = textObject.AddComponent<TextMesh>();
+        text.text = "ROAD CLOSED";
+        text.fontSize = 96;
+        text.characterSize = 0.42f;
+        text.fontStyle = FontStyle.Bold;
+        text.anchor = TextAnchor.MiddleCenter;
+        text.alignment = TextAlignment.Center;
+        text.color = Color.white;
+
+        EnsureRoadClosedBoardCones(board);
+        EnsureRoadClosedBoardSolidPhysics(board);
+    }
+
+    private bool EnsureRoadClosedBoardCones(Transform board)
+    {
+        if (board.Find(RoadClosedBoardConesName) != null)
+        {
+            return false;
+        }
+
+        Transform cones = CreateGroup(RoadClosedBoardConesName, board);
+        Material coneOrange = CreateMaterial(
+            "Traffic Cone Orange",
+            new Color(1f, 0.22f, 0.015f),
+            0.18f);
+        Material coneWhite = CreateMaterial(
+            "Traffic Cone Reflective White",
+            new Color(1f, 0.96f, 0.82f),
+            0.28f);
+        Material coneBase = CreateMaterial(
+            "Traffic Cone Black Base",
+            new Color(0.035f, 0.04f, 0.045f),
+            0.08f);
+
+        const int coneCount = 7;
+        const float spacing = 1.75f;
+        for (int i = 0; i < coneCount; i++)
+        {
+            float x = (i - (coneCount - 1) * 0.5f) * spacing;
+            float z = -6f - Mathf.Abs(x) * 0.08f;
+            CreateColoredTrafficCone(
+                new Vector3(x, RoadY + RoadThickness, z),
+                coneOrange,
+                coneWhite,
+                coneBase,
+                cones);
+        }
+
+        return true;
+    }
+
+    private bool EnsureRoadClosedBoardSolidPhysics(Transform board)
+    {
+        bool changed = ConfigureFixedObstacleRigidbody(board.gameObject);
+
+        const string blockerName = "Full Width Solid Road Blocker";
+        Transform blocker = board.Find(blockerName);
+        if (blocker == null)
+        {
+            GameObject blockerObject = new GameObject(blockerName);
+            blocker = blockerObject.transform;
+            blocker.SetParent(board, false);
+            blocker.localPosition = new Vector3(0f, 1.25f, 0f);
+
+            BoxCollider blockerCollider =
+                blockerObject.AddComponent<BoxCollider>();
+            blockerCollider.center = Vector3.zero;
+            blockerCollider.size = new Vector3(
+                mainRoadWidth * roadWidthMultiplier + 1.5f,
+                2.5f,
+                1f);
+            blockerCollider.isTrigger = false;
+            changed = true;
+        }
+        else
+        {
+            BoxCollider blockerCollider =
+                blocker.GetComponent<BoxCollider>();
+            if (blockerCollider == null)
+            {
+                blockerCollider = blocker.gameObject.AddComponent<BoxCollider>();
+                changed = true;
+            }
+            blockerCollider.center = Vector3.zero;
+            blockerCollider.size = new Vector3(
+                mainRoadWidth * roadWidthMultiplier + 1.5f,
+                2.5f,
+                1f);
+            blockerCollider.isTrigger = false;
+        }
+
+        Transform cones = board.Find(RoadClosedBoardConesName);
+        if (cones == null)
+        {
+            return changed;
+        }
+
+        foreach (Transform cone in cones)
+        {
+            changed |= ConfigureFixedObstacleRigidbody(cone.gameObject);
+            BoxCollider coneCollider = cone.GetComponent<BoxCollider>();
+            if (coneCollider == null)
+            {
+                coneCollider = cone.gameObject.AddComponent<BoxCollider>();
+                changed = true;
+            }
+            coneCollider.center = new Vector3(0f, 0.62f, 0f);
+            coneCollider.size = new Vector3(0.95f, 1.25f, 0.95f);
+            coneCollider.isTrigger = false;
+        }
+
+        return changed;
+    }
+
+    private static bool ConfigureFixedObstacleRigidbody(GameObject obstacle)
+    {
+        Rigidbody body = obstacle.GetComponent<Rigidbody>();
+        bool added = false;
+        if (body == null)
+        {
+            body = obstacle.AddComponent<Rigidbody>();
+            added = true;
+        }
+
+        body.isKinematic = true;
+        body.useGravity = false;
+        body.detectCollisions = true;
+        body.interpolation = RigidbodyInterpolation.Interpolate;
+        body.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+        body.constraints = RigidbodyConstraints.FreezeAll;
+        body.maxDepenetrationVelocity = 10f;
+        return added;
+    }
+
+    private static void CreateColoredTrafficCone(
+        Vector3 localPosition,
+        Material orange,
+        Material white,
+        Material black,
+        Transform parent)
+    {
+        Transform cone = CreateGroup("Orange and White Traffic Cone", parent);
+        cone.localPosition = localPosition;
+
+        GameObject baseObject = CreateCube(
+            "Black Cone Base",
+            Vector3.zero,
+            new Vector3(0.92f, 0.12f, 0.92f),
+            black,
+            cone,
+            true,
+            true);
+        baseObject.transform.localPosition = new Vector3(0f, 0.06f, 0f);
+
+        CreateConeSection(
+            "Orange Lower Cone",
+            new Vector3(0f, 0.34f, 0f),
+            new Vector3(0.72f, 0.22f, 0.72f),
+            orange,
+            cone);
+        CreateConeSection(
+            "White Reflective Band",
+            new Vector3(0f, 0.63f, 0f),
+            new Vector3(0.52f, 0.09f, 0.52f),
+            white,
+            cone);
+        CreateConeSection(
+            "Orange Upper Cone",
+            new Vector3(0f, 0.88f, 0f),
+            new Vector3(0.34f, 0.17f, 0.34f),
+            orange,
+            cone);
+        CreateConeSection(
+            "Orange Cone Tip",
+            new Vector3(0f, 1.12f, 0f),
+            new Vector3(0.15f, 0.08f, 0.15f),
+            orange,
+            cone);
+    }
+
+    private static void CreateConeSection(
+        string sectionName,
+        Vector3 localPosition,
+        Vector3 localScale,
+        Material material,
+        Transform parent)
+    {
+        GameObject section = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        section.name = sectionName;
+        section.transform.SetParent(parent, false);
+        section.transform.localPosition = localPosition;
+        section.transform.localScale = localScale;
+        section.GetComponent<Renderer>().sharedMaterial = material;
+        RemoveCollider(section);
+    }
+
+    private static void CreateBoardBorderPiece(
+        Vector3 localPosition,
+        Vector3 localScale,
+        Material material,
+        Transform parent)
+    {
+        GameObject border = CreateCube(
+            "White Board Border",
+            Vector3.zero,
+            localScale,
+            material,
+            parent,
+            false,
+            true);
+        border.transform.localPosition = localPosition;
     }
 
     private void BuildStartAndFinish(Transform parent)
@@ -781,31 +2213,57 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         };
 
         var placedBuildings = new List<Vector3>();
+        var placedBuildingRadii = new List<float>();
         int totalBuildings = heights.Length * copiesPerDesign;
+        float totalRoadLength = 0f;
+        for (int routeIndex = 0; routeIndex < generatedMainRoutes.Count; routeIndex++)
+        {
+            totalRoadLength += CalculatePathLength(generatedMainRoutes[routeIndex]);
+        }
+
         for (int instanceIndex = 0; instanceIndex < totalBuildings; instanceIndex++)
         {
             int designIndex = instanceIndex % heights.Length;
             int copyNumber = instanceIndex / heights.Length + 1;
-            int routeIndex = instanceIndex % generatedMainRoutes.Count;
-            int slotAlongRoute = instanceIndex / generatedMainRoutes.Count;
-            float progress = 0.14f + slotAlongRoute * 0.145f
-                             + (routeIndex % 3) * 0.012f;
-            float sideSign = slotAlongRoute % 2 == 0 ? -1f : 1f;
-            float roadSetback = 58f + (designIndex % 5) * 9f;
+            float networkDistance =
+                totalRoadLength * ((instanceIndex + 0.5f) / totalBuildings);
+            int routeIndex;
+            float progress;
+            GetRoadAnchorAtNetworkDistance(
+                networkDistance,
+                out routeIndex,
+                out progress);
+            float sideSign = instanceIndex % 2 == 0 ? -1f : 1f;
+            float width = 30f + (designIndex % 5) * 7f;
+            float depth = 28f + ((designIndex * 3) % 5) * 6f;
+            float buildingRadius =
+                Mathf.Sqrt(width * width + depth * depth) * 0.5f;
+            float roadSetback =
+                30f + depth * 0.5f + (designIndex % 3) * 7f;
 
             Vector3 roadPoint = GetPointAtProgress(generatedMainRoutes[routeIndex], progress);
             Vector3 roadDirection = GetDirectionAtProgress(generatedMainRoutes[routeIndex], progress);
+            roadPoint.y = 0f;
+            roadDirection.y = 0f;
+            roadDirection.Normalize();
             Vector3 roadSide = new Vector3(-roadDirection.z, 0f, roadDirection.x);
             Vector3 position = FindClearBuildingPosition(
                 roadPoint,
+                roadDirection,
                 roadSide,
                 sideSign,
                 roadSetback,
-                placedBuildings);
+                depth,
+                buildingRadius,
+                placedBuildings,
+                placedBuildingRadii);
             placedBuildings.Add(position);
+            placedBuildingRadii.Add(buildingRadius);
 
             // The building's front facade faces its associated road.
-            Vector3 facingRoad = (roadPoint - position).normalized;
+            Vector3 facingRoad = roadPoint - position;
+            facingRoad.y = 0f;
+            facingRoad.Normalize();
             Quaternion roadFacingRotation = Quaternion.LookRotation(facingRoad, Vector3.up);
             BuildBuildingDesign(
                 designIndex,
@@ -817,37 +2275,90 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         }
     }
 
+    private void GetRoadAnchorAtNetworkDistance(
+        float networkDistance,
+        out int routeIndex,
+        out float progress)
+    {
+        routeIndex = 0;
+        progress = 0.5f;
+
+        for (int i = 0; i < generatedMainRoutes.Count; i++)
+        {
+            float routeLength = CalculatePathLength(generatedMainRoutes[i]);
+            if (networkDistance <= routeLength || i == generatedMainRoutes.Count - 1)
+            {
+                routeIndex = i;
+                progress = Mathf.Clamp(
+                    networkDistance / Mathf.Max(routeLength, 0.001f),
+                    0.035f,
+                    0.965f);
+                return;
+            }
+            networkDistance -= routeLength;
+        }
+    }
+
     private Vector3 FindClearBuildingPosition(
         Vector3 roadPoint,
+        Vector3 roadDirection,
         Vector3 roadSide,
         float preferredSide,
         float initialSetback,
-        List<Vector3> placedBuildings)
+        float buildingDepth,
+        float buildingRadius,
+        List<Vector3> placedBuildings,
+        List<float> placedBuildingRadii)
     {
-        Vector3 bestPosition = ClampBuildingToMap(roadPoint + roadSide * preferredSide * initialSetback);
+        Vector3 bestPosition =
+            ClampBuildingToMap(roadPoint + roadSide * preferredSide * initialSetback);
+        float bestClearanceScore = float.MinValue;
+        float requiredRoadClearance = 18f + buildingDepth * 0.5f;
 
-        for (int attempt = 0; attempt < 10; attempt++)
+        for (int attempt = 0; attempt < 28; attempt++)
         {
             float side = attempt % 2 == 0 ? preferredSide : -preferredSide;
-            float setback = initialSetback + (attempt / 2) * 18f;
-            Vector3 candidate = ClampBuildingToMap(roadPoint + roadSide * side * setback);
+            int searchRing = attempt / 4;
+            float setback = initialSetback + searchRing * 13f;
+            int longitudinalStep = attempt % 4;
+            float longitudinalOffset = longitudinalStep == 0
+                ? 0f
+                : (longitudinalStep % 2 == 0 ? -1f : 1f)
+                    * (36f + searchRing * 11f);
+            Vector3 candidate = ClampBuildingToMap(
+                roadPoint
+                + roadDirection * longitudinalOffset
+                + roadSide * side * setback);
 
             bool overlapsBuilding = false;
-            foreach (Vector3 existing in placedBuildings)
+            for (int i = 0; i < placedBuildings.Count; i++)
             {
-                if (Vector3.Distance(candidate, existing) < 72f)
+                float requiredSpacing =
+                    (buildingRadius + placedBuildingRadii[i]) * 0.72f + 10f;
+                if (Vector3.Distance(candidate, placedBuildings[i]) < requiredSpacing)
                 {
                     overlapsBuilding = true;
                     break;
                 }
             }
 
-            if (!overlapsBuilding && DistanceToRoadNetwork(candidate) >= 34f)
+            float roadClearance = DistanceToRoadNetwork(candidate);
+            float junctionClearance = DistanceToNearestIntersection(candidate);
+            if (!overlapsBuilding
+                && roadClearance >= requiredRoadClearance
+                && junctionClearance >= 46f)
             {
                 return candidate;
             }
 
-            bestPosition = candidate;
+            float clearanceScore =
+                Mathf.Min(roadClearance - requiredRoadClearance, junctionClearance - 46f)
+                - (overlapsBuilding ? 1000f : 0f);
+            if (clearanceScore > bestClearanceScore)
+            {
+                bestClearanceScore = clearanceScore;
+                bestPosition = candidate;
+            }
         }
 
         return bestPosition;
@@ -860,9 +2371,26 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         {
             for (int i = 0; i < route.Length - 1; i++)
             {
-                Vector3 closest = ClosestPointOnSegment(position, route[i], route[i + 1]);
-                nearestDistance = Mathf.Min(nearestDistance, Vector3.Distance(position, closest));
+                nearestDistance = Mathf.Min(
+                    nearestDistance,
+                    DistancePointToSegmentXZ(position, route[i], route[i + 1]));
             }
+        }
+        return nearestDistance;
+    }
+
+    private float DistanceToNearestIntersection(Vector3 position)
+    {
+        float nearestDistance = float.MaxValue;
+        for (int i = 0; i < generatedIntersectionPoints.Count; i++)
+        {
+            Vector2 buildingPoint = new Vector2(position.x, position.z);
+            Vector2 intersectionPoint = new Vector2(
+                generatedIntersectionPoints[i].x,
+                generatedIntersectionPoints[i].z);
+            nearestDistance = Mathf.Min(
+                nearestDistance,
+                Vector2.Distance(buildingPoint, intersectionPoint));
         }
         return nearestDistance;
     }
@@ -1089,6 +2617,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         roadWhite = CreateMaterial("Road White", new Color(0.92f, 0.92f, 0.86f), 0.2f);
         roadYellow = CreateMaterial("Road Centre Yellow", new Color(0.95f, 0.68f, 0.08f), 0.2f);
         concrete = CreateMaterial("Median Concrete", new Color(0.34f, 0.35f, 0.34f), 0.05f);
+        roadBoundary = CreateMaterial("Road Safety Boundary", new Color(0.66f, 0.67f, 0.64f), 0.18f);
         startGreen = CreateMaterial("Start Green", new Color(0.05f, 0.72f, 0.18f), 0.15f);
         finishRed = CreateMaterial("Finish Red", new Color(0.85f, 0.06f, 0.04f), 0.15f);
         darkGlass = CreateMaterial("Dark Building Glass", new Color(0.035f, 0.13f, 0.19f), 0.82f);
@@ -1110,8 +2639,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         var material = new Material(shader)
         {
             name = materialName,
-            color = colour,
-            hideFlags = HideFlags.HideAndDontSave
+            color = colour
         };
         if (material.HasProperty("_BaseColor"))
         {
@@ -1128,6 +2656,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
 
     private void DestroyGeneratedCity()
     {
+        PreserveExistingRoadSafetyBoundaries();
         Transform existing = transform.Find(GeneratedRootName);
         if (existing != null)
         {
@@ -1136,13 +2665,159 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         generatedRoot = null;
     }
 
+    private void DestroyManualRoadSafetyBoundaries()
+    {
+        Transform manualRoot = transform.Find(ManualBoundaryRootName);
+        if (manualRoot != null)
+        {
+            DestroyGeneratedObject(manualRoot.gameObject);
+        }
+        keepExistingManualBoundaryLayout = false;
+        manualBoundarySequence = 0;
+    }
+
+    private void ApplyPermanentBoundaryOverrides()
+    {
+        Transform manualRoot = transform.Find(ManualBoundaryRootName);
+        if (manualRoot == null)
+        {
+            return;
+        }
+
+        bool changed = false;
+        Transform boundary006 = manualRoot.Find("Road Safety Boundary 006");
+        if (boundary006 != null
+            && !Mathf.Approximately(boundary006.localScale.z, 700.8f))
+        {
+            Vector3 scale = boundary006.localScale;
+            scale.z = 700.8f;
+            boundary006.localScale = scale;
+            changed = true;
+        }
+
+        Transform boundary003 = manualRoot.Find("Road Safety Boundary 003");
+        if (boundary003 != null
+            && !Mathf.Approximately(boundary003.localScale.z, 366.7999f))
+        {
+            Vector3 scale = boundary003.localScale;
+            scale.z = 366.7999f;
+            boundary003.localScale = scale;
+            changed = true;
+        }
+
+        Transform boundary088 = manualRoot.Find("Road Safety Boundary 088");
+        if (boundary088 != null
+            && !Mathf.Approximately(boundary088.localScale.z, 300.8f))
+        {
+            Vector3 scale = boundary088.localScale;
+            scale.z = 300.8f;
+            boundary088.localScale = scale;
+            changed = true;
+        }
+
+        string[] deletedBoundaryNames =
+        {
+            "Road Safety Boundary 010",
+            "Road Safety Boundary 035",
+            "Road Safety Boundary 033",
+            "Road Safety Boundary 042",
+            "Road Safety Boundary 043",
+            "Road Safety Boundary 045",
+
+        };
+        for (int i = 0; i < deletedBoundaryNames.Length; i++)
+        {
+            Transform deletedBoundary = manualRoot.Find(deletedBoundaryNames[i]);
+            if (deletedBoundary != null)
+            {
+                DestroyGeneratedObject(deletedBoundary.gameObject);
+                changed = true;
+            }
+        }
+
+#if UNITY_EDITOR
+        if (changed && gameObject.scene.IsValid())
+        {
+            EditorSceneManager.MarkSceneDirty(gameObject.scene);
+        }
+#endif
+    }
+
     private void DestroyMaterials()
     {
+        var preservedMaterials = new HashSet<Material>();
+        Transform manualBoundaries = transform.Find(ManualBoundaryRootName);
+        if (manualBoundaries != null)
+        {
+            foreach (Renderer boundaryRenderer
+                     in manualBoundaries.GetComponentsInChildren<Renderer>(true))
+            {
+                foreach (Material material in boundaryRenderer.sharedMaterials)
+                {
+                    if (material != null)
+                    {
+                        preservedMaterials.Add(material);
+                    }
+                }
+            }
+        }
+
         foreach (Material material in generatedMaterials)
         {
-            DestroyGeneratedObject(material);
+            if (!preservedMaterials.Contains(material))
+            {
+                DestroyGeneratedObject(material);
+            }
         }
         generatedMaterials.Clear();
+    }
+
+    private void PreserveExistingRoadSafetyBoundaries()
+    {
+        if (Application.isPlaying)
+        {
+            return;
+        }
+
+        Transform cityRoot = transform.Find(GeneratedRootName);
+        if (cityRoot == null)
+        {
+            return;
+        }
+
+        var boundaries = new List<Transform>();
+        foreach (Transform child in cityRoot.GetComponentsInChildren<Transform>(true))
+        {
+            if (child.name.StartsWith("Road Safety Boundary"))
+            {
+                boundaries.Add(child);
+            }
+        }
+        if (boundaries.Count == 0)
+        {
+            return;
+        }
+
+        Transform manualRoot = transform.Find(ManualBoundaryRootName);
+        if (manualRoot == null)
+        {
+            manualRoot = new GameObject(ManualBoundaryRootName).transform;
+            manualRoot.SetParent(transform, false);
+        }
+
+        foreach (Transform boundary in boundaries)
+        {
+            // worldPositionStays keeps every manual position, rotation and
+            // scale exactly as it was before leaving the generated hierarchy.
+            boundary.SetParent(manualRoot, true);
+        }
+
+#if UNITY_EDITOR
+        if (gameObject.scene.IsValid())
+        {
+            EditorSceneManager.MarkSceneDirty(gameObject.scene);
+        }
+#endif
     }
 
     private static void DestroyGeneratedObject(Object generatedObject)
@@ -1160,5 +2835,172 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         {
             DestroyImmediate(generatedObject);
         }
+    }
+
+    private void EnsureManualRoadSafetyBoundaries()
+    {
+        if (HasManualRoadSafetyBoundaries())
+        {
+            return;
+        }
+
+        if (roadBoundary == null)
+        {
+            roadBoundary = CreateMaterial(
+                "Road Safety Boundary",
+                new Color(0.66f, 0.67f, 0.64f),
+                0.18f);
+        }
+
+        PrepareManualBoundaryGeneration();
+        Vector3 forward = GetRaceDirection();
+        Vector3 left = new Vector3(-forward.z, 0f, forward.x);
+        Vector3 right = -left;
+        Vector3 curvedRoadEntry =
+            StartPosition + forward * curvedRoadEntryDistance;
+        Vector3 curvedRoadExit =
+            curvedRoadEntry + forward * curvedRoadLengthAlongMain;
+        Vector3 rightSideStraightStart =
+            curvedRoadExit + forward * 180f + right * 150f;
+        Vector3 flyoverConnection =
+            rightSideStraightStart + forward * (OppositeCurveStraightLength * 0.62f);
+        Vector3 rightSideStraightEnd =
+            rightSideStraightStart + forward * OppositeCurveStraightLength;
+        Vector3 oppositeCurveRejoin =
+            curvedRoadExit
+            + forward * (180f + OppositeCurveStraightLength + 320f);
+        Vector3[] mainRoad =
+        {
+            StartPosition,
+            curvedRoadEntry,
+            curvedRoadExit,
+            oppositeCurveRejoin,
+            FinishPosition
+        };
+        Vector3[] originalCurvedRoad = BuildShallowCurvedConnector(
+            curvedRoadEntry,
+            curvedRoadExit,
+            forward,
+            left);
+        int branchJunctionIndex;
+        Vector3[] curvedRoad = InsertPointAtProgress(
+            originalCurvedRoad,
+            ExistingCurveBranchProgress,
+            out branchJunctionIndex);
+        Vector3 branchJunction = curvedRoad[branchJunctionIndex];
+        Vector3 branchDirection =
+            GetDirectionAtProgress(curvedRoad, ExistingCurveBranchProgress);
+        Vector3[] branchStraight =
+        {
+            branchJunction,
+            branchJunction + branchDirection * NewBranchStraightLength
+        };
+        Vector3[] rightSideExtension = CombinePaths(
+            SampleCubicBezier(
+                curvedRoadExit,
+                curvedRoadExit + forward * 90f,
+                rightSideStraightStart - forward * 90f,
+                rightSideStraightStart,
+                8),
+            new[]
+            {
+                rightSideStraightStart,
+                flyoverConnection,
+                rightSideStraightEnd
+            },
+            SampleCubicBezier(
+                rightSideStraightEnd,
+                rightSideStraightEnd + forward * 110f,
+                oppositeCurveRejoin - forward * 140f + right * 48f,
+                oppositeCurveRejoin,
+                12));
+        int flyoverConnectionIndex = FindClosestPointIndex(
+            rightSideExtension,
+            flyoverConnection);
+
+        CreateManualBoundariesAlongPath(
+            mainRoad,
+            mainRoadWidth * roadWidthMultiplier,
+            new HashSet<int> { 1, 2, 3 });
+        CreateManualBoundariesAlongPath(
+            curvedRoad,
+            mainRoadWidth * roadWidthMultiplier,
+            new HashSet<int> { branchJunctionIndex });
+        CreateManualBoundariesAlongPath(
+            rightSideExtension,
+            mainRoadWidth * roadWidthMultiplier,
+            new HashSet<int> { flyoverConnectionIndex });
+        CreateManualBoundariesAlongPath(
+            branchStraight,
+            mainRoadWidth * roadWidthMultiplier);
+
+#if UNITY_EDITOR
+        if (gameObject.scene.IsValid())
+        {
+            EditorSceneManager.MarkSceneDirty(gameObject.scene);
+        }
+#endif
+    }
+
+    private void CreateManualBoundariesAlongPath(
+        Vector3[] points,
+        float width,
+        HashSet<int> openBoundaryAtPointIndices = null)
+    {
+        for (int i = 0; i < points.Length - 1; i++)
+        {
+            CreateRoadBoundaries(
+                points[i],
+                points[i + 1],
+                width,
+                GetOrCreateManualBoundaryRoot(),
+                i == 0
+                    || (openBoundaryAtPointIndices != null
+                        && openBoundaryAtPointIndices.Contains(i))
+                    ? 12f
+                    : 0f,
+                i == points.Length - 2
+                    || (openBoundaryAtPointIndices != null
+                        && openBoundaryAtPointIndices.Contains(i + 1))
+                    ? 12f
+                    : 0f);
+        }
+    }
+
+    private void PrepareManualBoundaryGeneration()
+    {
+        manualBoundarySequence = 0;
+        keepExistingManualBoundaryLayout = HasManualRoadSafetyBoundaries();
+    }
+
+    private bool HasManualRoadSafetyBoundaries()
+    {
+        Transform manualRoot = transform.Find(ManualBoundaryRootName);
+        if (manualRoot == null)
+        {
+            return false;
+        }
+
+        foreach (Transform child
+                 in manualRoot.GetComponentsInChildren<Transform>(true))
+        {
+            if (child != manualRoot
+                && child.name.StartsWith("Road Safety Boundary"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Transform GetOrCreateManualBoundaryRoot()
+    {
+        Transform manualRoot = transform.Find(ManualBoundaryRootName);
+        if (manualRoot == null)
+        {
+            manualRoot = new GameObject(ManualBoundaryRootName).transform;
+            manualRoot.SetParent(transform, false);
+        }
+        return manualRoot;
     }
 }

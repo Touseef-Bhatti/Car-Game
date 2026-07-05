@@ -25,6 +25,7 @@ public sealed class PhysicsCarController : MonoBehaviour
     [SerializeField] private float suspensionDistance = 0.24f;
     [SerializeField] private float antiRollForce = 8500f;
     [SerializeField] private float aerodynamicDownforce = 38f;
+    [SerializeField] private float collisionDriveRecoverySeconds = 0.45f;
 
     [Header("Game")]
     [SerializeField] private float requiredTimeSeconds = 180f;
@@ -39,8 +40,17 @@ public sealed class PhysicsCarController : MonoBehaviour
     private float elapsedTime;
     private bool raceFinished;
     private bool raceWon;
+    private float collisionRecoveryRemaining;
+    private float collisionDriveScale = 1f;
     private GUIStyle hudStyle;
     private GUIStyle resultStyle;
+    private GUIStyle gaugeValueStyle;
+    private GUIStyle gaugeUnitStyle;
+    private GUIStyle gaugeCaptionStyle;
+    private GUIStyle countdownStyle;
+    private GUIStyle directionDistanceStyle;
+    private Texture2D gaugeFaceTexture;
+    private Texture2D finishArrowTexture;
 
     public float SpeedKph => carBody == null ? 0f : carBody.linearVelocity.magnitude * 3.6f;
 
@@ -128,6 +138,7 @@ public sealed class PhysicsCarController : MonoBehaviour
         ApplyAntiRoll(wheels[0].Collider, wheels[1].Collider);
         ApplyAntiRoll(wheels[2].Collider, wheels[3].Collider);
         carBody.AddForce(-transform.up * (SpeedKph * aerodynamicDownforce), ForceMode.Force);
+        UpdateCollisionRecovery();
 
         if (transform.position.y < -2f)
         {
@@ -156,6 +167,9 @@ public sealed class PhysicsCarController : MonoBehaviour
         carBody.isKinematic = false;
         carBody.useGravity = true;
         carBody.maxDepenetrationVelocity = 12f;
+        carBody.maxAngularVelocity = 7f;
+        carBody.solverIterations = 12;
+        carBody.solverVelocityIterations = 4;
         carBody.WakeUp();
     }
 
@@ -354,6 +368,57 @@ public sealed class PhysicsCarController : MonoBehaviour
         chassis.center = new Vector3(0f, 0.08f, 0f);
         chassis.size = new Vector3(1.92f, 1.22f, 4.5f);
         chassis.isTrigger = false;
+
+        // Keep the authored WheelColliders, but remove unpredictable imported
+        // mesh/wheel collision shapes from the rigidbody compound.
+        foreach (Collider childCollider in GetComponentsInChildren<Collider>(true))
+        {
+            if (childCollider != chassis && !(childCollider is WheelCollider))
+            {
+                childCollider.enabled = false;
+            }
+        }
+    }
+
+    private void OnCollisionEnter(Collision collision)
+    {
+        if (!Application.isPlaying || carBody == null || collision.contactCount == 0)
+        {
+            return;
+        }
+
+        float impactSpeed = collision.impulse.magnitude / Mathf.Max(carBody.mass, 1f);
+        if (impactSpeed < 1.25f)
+        {
+            return;
+        }
+
+        // Briefly stop the drive assist from immediately cancelling the
+        // momentum transfer produced by a real impact.
+        float impactStrength = Mathf.InverseLerp(1.25f, 12f, impactSpeed);
+        collisionDriveScale = Mathf.Lerp(0.72f, 0.12f, impactStrength);
+        collisionRecoveryRemaining = Mathf.Lerp(
+            collisionDriveRecoverySeconds * 0.45f,
+            collisionDriveRecoverySeconds,
+            impactStrength);
+    }
+
+    private void UpdateCollisionRecovery()
+    {
+        if (collisionRecoveryRemaining <= 0f)
+        {
+            collisionDriveScale = 1f;
+            return;
+        }
+
+        collisionRecoveryRemaining = Mathf.Max(
+            0f,
+            collisionRecoveryRemaining - Time.fixedDeltaTime);
+        float recoveryRate = 1f / Mathf.Max(collisionDriveRecoverySeconds, 0.05f);
+        collisionDriveScale = Mathf.MoveTowards(
+            collisionDriveScale,
+            1f,
+            recoveryRate * Time.fixedDeltaTime);
     }
 
     private void ReadInput()
@@ -415,7 +480,10 @@ public sealed class PhysicsCarController : MonoBehaviour
         float speedLimiter = Mathf.Clamp01(1f - SpeedKph / maximumSpeedKph);
         float motorTorque = brakingToChangeDirection || raceFinished
             ? 0f
-            : driveInput * maximumMotorTorque * Mathf.Max(0.18f, speedLimiter);
+            : driveInput
+              * maximumMotorTorque
+              * Mathf.Max(0.18f, speedLimiter)
+              * collisionDriveScale;
         float footBrake = brakingToChangeDirection || raceFinished ? maximumBrakeTorque : 0f;
 
         foreach (WheelData wheel in wheels)
@@ -442,7 +510,8 @@ public sealed class PhysicsCarController : MonoBehaviour
         {
             float reverseScale = driveInput < 0f ? 0.58f : 1f;
             carBody.AddForce(
-                transform.forward * (driveInput * groundedDriveForce * reverseScale),
+                transform.forward
+                * (driveInput * groundedDriveForce * reverseScale * collisionDriveScale),
                 ForceMode.Force);
             carBody.WakeUp();
         }
@@ -558,15 +627,22 @@ public sealed class PhysicsCarController : MonoBehaviour
             Flatten(ProceduralDrivingCity.FinishPosition));
         string remainingTime = Mathf.Max(0f, requiredTimeSeconds - elapsedTime).ToString("0.0");
 
-        GUI.Label(
-            new Rect(24f, 22f, 560f, 160f),
-            "SPEED  " + SpeedKph.ToString("000") + " km/h"
-            + "\nTIME   " + remainingTime + " s"
-            + "\nFINISH " + distance.ToString("0") + " m"
-            + "\nINPUT  Drive " + driveInput.ToString("0.0")
-            + "  Steer " + steeringInput.ToString("0.0")
-            + "\nWASD / Arrows: Drive   Space: Handbrake   R: Restart",
-            hudStyle);
+        float speedometerSize = Mathf.Clamp(Screen.height * 0.22f, 170f, 230f);
+        float margin = Mathf.Clamp(Screen.width * 0.014f, 18f, 30f);
+        Rect speedometerRect = new Rect(
+            Screen.width - speedometerSize - margin,
+            Screen.height - speedometerSize - margin,
+            speedometerSize,
+            speedometerSize);
+
+        DrawDashboardGauge(
+            speedometerRect,
+            Mathf.Clamp01(SpeedKph / maximumSpeedKph),
+            SpeedKph.ToString("000"),
+            "KM/H",
+            "SPEED",
+            true);
+        DrawCountdownAndFinishDirection(remainingTime, distance);
 
         if (raceFinished)
         {
@@ -578,6 +654,114 @@ public sealed class PhysicsCarController : MonoBehaviour
                 result + "\nPress R to restart",
                 resultStyle);
         }
+    }
+
+    private void DrawCountdownAndFinishDirection(string remainingTime, float distance)
+    {
+        float remainingRatio = Mathf.Clamp01(
+            (requiredTimeSeconds - elapsedTime) / Mathf.Max(requiredTimeSeconds, 0.01f));
+        Color timerColour = Color.Lerp(
+            new Color(1f, 0.08f, 0.04f, 1f),
+            new Color(0.12f, 1f, 0.24f, 1f),
+            remainingRatio);
+        if (remainingRatio < 0.12f)
+        {
+            timerColour *= Mathf.Lerp(0.58f, 1f, Mathf.PingPong(Time.time * 3f, 1f));
+            timerColour.a = 1f;
+        }
+
+        countdownStyle.normal.textColor = timerColour;
+        GUI.Label(
+            new Rect(Screen.width * 0.5f - 150f, 18f, 300f, 48f),
+            "TIME  " + remainingTime + " s",
+            countdownStyle);
+
+        Vector3 directionToFinish = Flatten(ProceduralDrivingCity.FinishPosition - transform.position);
+        float directionAngle = directionToFinish.sqrMagnitude > 0.01f
+            ? Vector3.SignedAngle(Flatten(transform.forward), directionToFinish, Vector3.up)
+            : 0f;
+        Rect arrowRect = new Rect(Screen.width * 0.5f - 18f, 70f, 36f, 36f);
+
+        Matrix4x4 previousMatrix = GUI.matrix;
+        GUIUtility.RotateAroundPivot(directionAngle, arrowRect.center);
+        GUI.DrawTexture(arrowRect, finishArrowTexture, ScaleMode.StretchToFill, true);
+        GUI.matrix = previousMatrix;
+
+        GUI.Label(
+            new Rect(Screen.width * 0.5f - 90f, 105f, 180f, 24f),
+            "FINISH  " + distance.ToString("0") + " m",
+            directionDistanceStyle);
+    }
+
+    private void DrawDashboardGauge(
+        Rect rect,
+        float progress,
+        string value,
+        string unit,
+        string caption,
+        bool drawTicks)
+    {
+        GUI.DrawTexture(rect, gaugeFaceTexture, ScaleMode.StretchToFill, true);
+        Vector2 centre = rect.center;
+        float radius = rect.width * 0.5f;
+
+        if (drawTicks)
+        {
+            for (int tick = 0; tick <= 10; tick++)
+            {
+                float angle = Mathf.Lerp(-130f, 130f, tick / 10f);
+                float radians = angle * Mathf.Deg2Rad;
+                Vector2 tickCentre = centre + new Vector2(
+                    Mathf.Sin(radians),
+                    -Mathf.Cos(radians)) * radius * 0.78f;
+                float tickSize = tick % 5 == 0 ? 6f : 3f;
+                Color previousColour = GUI.color;
+                GUI.color = tick >= 8
+                    ? new Color(1f, 0.25f, 0.12f, 1f)
+                    : new Color(0.76f, 0.86f, 0.9f, 0.95f);
+                GUI.DrawTexture(
+                    new Rect(
+                        tickCentre.x - tickSize * 0.5f,
+                        tickCentre.y - tickSize * 0.5f,
+                        tickSize,
+                        tickSize),
+                    Texture2D.whiteTexture);
+                GUI.color = previousColour;
+            }
+        }
+
+        float needleAngle = Mathf.Lerp(-130f, 130f, Mathf.Clamp01(progress));
+        Matrix4x4 previousMatrix = GUI.matrix;
+        Color oldColour = GUI.color;
+        GUIUtility.RotateAroundPivot(needleAngle, centre);
+        GUI.color = new Color(1f, 0.17f, 0.08f, 1f);
+        GUI.DrawTexture(
+            new Rect(centre.x - 1.8f, centre.y - radius * 0.68f, 3.6f, radius * 0.69f),
+            Texture2D.whiteTexture);
+        GUI.matrix = previousMatrix;
+        GUI.color = oldColour;
+
+        GUI.DrawTexture(
+            new Rect(centre.x - 6f, centre.y - 6f, 12f, 12f),
+            gaugeFaceTexture,
+            ScaleMode.StretchToFill,
+            true);
+
+        gaugeCaptionStyle.fontSize = Mathf.RoundToInt(rect.width * 0.09f);
+        gaugeValueStyle.fontSize = Mathf.RoundToInt(rect.width * (drawTicks ? 0.22f : 0.20f));
+        gaugeUnitStyle.fontSize = Mathf.RoundToInt(rect.width * 0.075f);
+        GUI.Label(
+            new Rect(rect.x, rect.y + rect.height * 0.20f, rect.width, rect.height * 0.16f),
+            caption,
+            gaugeCaptionStyle);
+        GUI.Label(
+            new Rect(rect.x, rect.y + rect.height * 0.49f, rect.width, rect.height * 0.24f),
+            value,
+            gaugeValueStyle);
+        GUI.Label(
+            new Rect(rect.x, rect.y + rect.height * 0.70f, rect.width, rect.height * 0.12f),
+            unit,
+            gaugeUnitStyle);
     }
 
     private void EnsureGuiStyles()
@@ -601,6 +785,149 @@ public sealed class PhysicsCarController : MonoBehaviour
             alignment = TextAnchor.MiddleCenter,
             normal = { textColor = Color.white }
         };
+        gaugeCaptionStyle = new GUIStyle(GUI.skin.label)
+        {
+            alignment = TextAnchor.MiddleCenter,
+            fontStyle = FontStyle.Bold,
+            normal = { textColor = new Color(0.55f, 0.68f, 0.74f, 1f) }
+        };
+        gaugeValueStyle = new GUIStyle(GUI.skin.label)
+        {
+            alignment = TextAnchor.MiddleCenter,
+            fontStyle = FontStyle.Bold,
+            normal = { textColor = Color.white }
+        };
+        gaugeUnitStyle = new GUIStyle(GUI.skin.label)
+        {
+            alignment = TextAnchor.MiddleCenter,
+            fontStyle = FontStyle.Bold,
+            normal = { textColor = new Color(0.72f, 0.8f, 0.84f, 1f) }
+        };
+        countdownStyle = new GUIStyle(GUI.skin.label)
+        {
+            fontSize = 28,
+            fontStyle = FontStyle.Bold,
+            alignment = TextAnchor.MiddleCenter,
+            normal = { textColor = Color.green }
+        };
+        directionDistanceStyle = new GUIStyle(GUI.skin.label)
+        {
+            fontSize = 14,
+            fontStyle = FontStyle.Bold,
+            alignment = TextAnchor.MiddleCenter,
+            normal = { textColor = Color.white }
+        };
+        gaugeFaceTexture = CreateGaugeFaceTexture();
+        finishArrowTexture = CreateConcaveArrowTexture();
+    }
+
+    private static Texture2D CreateConcaveArrowTexture()
+    {
+        const int size = 64;
+        var texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
+        {
+            name = "Concave Finish Direction Arrow",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp,
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        var pixels = new Color32[size * size];
+        Vector2[] arrowShape =
+        {
+            new Vector2(size * 0.50f, size * 0.96f),
+            new Vector2(size * 0.91f, size * 0.12f),
+            new Vector2(size * 0.50f, size * 0.32f),
+            new Vector2(size * 0.09f, size * 0.12f)
+        };
+        Color arrowColour = new Color(0.06f, 0.94f, 1f, 1f);
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                bool inside = IsPointInsidePolygon(
+                    new Vector2(x + 0.5f, y + 0.5f),
+                    arrowShape);
+                pixels[y * size + x] = inside ? arrowColour : Color.clear;
+            }
+        }
+
+        texture.SetPixels32(pixels);
+        texture.Apply(false, true);
+        return texture;
+    }
+
+    private static bool IsPointInsidePolygon(Vector2 point, Vector2[] polygon)
+    {
+        bool inside = false;
+        for (int current = 0, previous = polygon.Length - 1;
+             current < polygon.Length;
+             previous = current++)
+        {
+            Vector2 a = polygon[current];
+            Vector2 b = polygon[previous];
+            bool crosses = (a.y > point.y) != (b.y > point.y)
+                           && point.x < (b.x - a.x)
+                           * (point.y - a.y)
+                           / Mathf.Max(Mathf.Abs(b.y - a.y), 0.0001f)
+                           * Mathf.Sign(b.y - a.y)
+                           + a.x;
+            if (crosses)
+            {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+    private static Texture2D CreateGaugeFaceTexture()
+    {
+        const int size = 128;
+        var texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
+        {
+            name = "Dashboard Gauge Face",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp,
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        var pixels = new Color32[size * size];
+        Vector2 centre = new Vector2((size - 1) * 0.5f, (size - 1) * 0.5f);
+        float radius = size * 0.5f;
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float distance = Vector2.Distance(new Vector2(x, y), centre) / radius;
+                Color colour;
+                if (distance > 1f)
+                {
+                    colour = Color.clear;
+                }
+                else if (distance > 0.94f)
+                {
+                    colour = new Color(0.38f, 0.45f, 0.48f, 0.98f);
+                }
+                else if (distance > 0.89f)
+                {
+                    colour = new Color(0.04f, 0.055f, 0.065f, 0.98f);
+                }
+                else
+                {
+                    float centreGlow = Mathf.Clamp01(1f - distance);
+                    colour = new Color(
+                        0.018f + centreGlow * 0.018f,
+                        0.026f + centreGlow * 0.028f,
+                        0.032f + centreGlow * 0.035f,
+                        0.94f);
+                }
+                pixels[y * size + x] = colour;
+            }
+        }
+
+        texture.SetPixels32(pixels);
+        texture.Apply(false, true);
+        return texture;
     }
 
     private static Bounds CalculateRendererBounds(Transform root)
@@ -639,6 +966,14 @@ public sealed class PhysicsCarController : MonoBehaviour
     private static Vector3 Flatten(Vector3 value)
     {
         return new Vector3(value.x, 0f, value.z);
+    }
+
+    private void OnDestroy()
+    {
+        DestroyGeneratedObject(gaugeFaceTexture);
+        DestroyGeneratedObject(finishArrowTexture);
+        gaugeFaceTexture = null;
+        finishArrowTexture = null;
     }
 
     private static void DestroyGeneratedObject(Object generatedObject)

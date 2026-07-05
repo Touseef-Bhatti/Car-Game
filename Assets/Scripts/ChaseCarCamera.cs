@@ -5,10 +5,10 @@ using UnityEngine;
 public sealed class ChaseCarCamera : MonoBehaviour
 {
     [SerializeField] private Transform target;
-    [SerializeField] private Vector3 followOffset = new Vector3(0f, 4.25f, -8.6f);
-    [SerializeField] private float positionSmoothness = 6.5f;
-    [SerializeField] private float rotationSmoothness = 8f;
-    [SerializeField] private float lookAheadDistance = 7.5f;
+    [SerializeField] private Vector3 followOffset = new Vector3(0f, 2.55f, -4.9f);
+    [SerializeField] private float positionSmoothness = 8.5f;
+    [SerializeField] private float rotationSmoothness = 9f;
+    [SerializeField] private float lookAheadDistance = 4f;
     [SerializeField] private float cameraCollisionRadius = 0.32f;
 
     private Camera chaseCamera;
@@ -48,7 +48,7 @@ public sealed class ChaseCarCamera : MonoBehaviour
 
         if (chaseCamera != null && targetCar != null)
         {
-            float speedFov = Mathf.Lerp(64f, 76f, Mathf.InverseLerp(0f, 170f, targetCar.SpeedKph));
+            float speedFov = Mathf.Lerp(54f, 66f, Mathf.InverseLerp(0f, 170f, targetCar.SpeedKph));
             chaseCamera.fieldOfView = Mathf.Lerp(
                 chaseCamera.fieldOfView,
                 speedFov,

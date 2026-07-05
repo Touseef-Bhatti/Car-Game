@@ -7,6 +7,7 @@ using UnityEngine.SceneManagement;
 internal static class CarModelReferenceFixer
 {
     private const string ModelPath = "Assets/cars/Range Rover Sports 2018 (.FBX).fbx";
+    private const string JeepModelPath = "Assets/cars/Jeep/Jeep_Renegade_2016.fbx";
     private const string PlayerObjectName = "Player Range Rover";
 
     static CarModelReferenceFixer()
@@ -22,10 +23,15 @@ internal static class CarModelReferenceFixer
         }
 
         GameObject modelRoot = AssetDatabase.LoadAssetAtPath<GameObject>(ModelPath);
+        GameObject jeepModelRoot = AssetDatabase.LoadAssetAtPath<GameObject>(JeepModelPath);
         if (modelRoot == null)
         {
             Debug.LogError("Could not load the Range Rover FBX root GameObject at " + ModelPath);
             return;
+        }
+        if (jeepModelRoot == null)
+        {
+            Debug.LogError("Could not load the Jeep FBX root GameObject at " + JeepModelPath);
         }
 
         for (int sceneIndex = 0; sceneIndex < SceneManager.sceneCount; sceneIndex++)
@@ -40,6 +46,7 @@ internal static class CarModelReferenceFixer
             foreach (GameObject root in scene.GetRootGameObjects())
             {
                 sceneChanged |= MarkGeneratedObjectsAsEditorOnly(root.transform);
+                sceneChanged |= RepairJeepReference(root, jeepModelRoot, scene);
                 Transform playerTransform = FindByName(root.transform, PlayerObjectName);
                 if (playerTransform == null)
                 {
@@ -90,6 +97,45 @@ internal static class CarModelReferenceFixer
                 EditorSceneManager.SaveScene(scene);
             }
         }
+    }
+
+    private static bool RepairJeepReference(
+        GameObject sceneRoot,
+        GameObject jeepModelRoot,
+        Scene scene)
+    {
+        if (jeepModelRoot == null)
+        {
+            return false;
+        }
+
+        ProceduralDrivingCity city =
+            sceneRoot.GetComponentInChildren<ProceduralDrivingCity>(true);
+        if (city == null)
+        {
+            return false;
+        }
+
+        var serializedCity = new SerializedObject(city);
+        SerializedProperty jeepProperty = serializedCity.FindProperty("jeepPrefab");
+        if (jeepProperty == null || jeepProperty.objectReferenceValue == jeepModelRoot)
+        {
+            return false;
+        }
+
+        jeepProperty.objectReferenceValue = jeepModelRoot;
+        serializedCity.ApplyModifiedPropertiesWithoutUndo();
+        EditorUtility.SetDirty(city);
+        EditorSceneManager.MarkSceneDirty(scene);
+
+        AssetDatabase.TryGetGUIDAndLocalFileIdentifier(
+            jeepModelRoot,
+            out string guid,
+            out long localId);
+        Debug.Log(
+            "Assigned Jeep traffic FBX reference (GUID "
+            + guid + ", local ID " + localId + ").");
+        return true;
     }
 
     private static bool MarkGeneratedObjectsAsEditorOnly(Transform current)
