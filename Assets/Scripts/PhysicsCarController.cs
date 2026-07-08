@@ -31,19 +31,33 @@ public sealed class PhysicsCarController : MonoBehaviour
     [SerializeField] private float requiredTimeSeconds = 180f;
     [SerializeField] private float finishRadiusMetres = 28f;
 
+    [Header("Audio")]
+    [SerializeField] private AudioClip carStartSound;
+    [SerializeField] private AudioClip carHornSound;
+    [SerializeField] private AudioClip driftSound;
+    [SerializeField] private float carStartVolume = 1f;
+    [SerializeField] private float hornVolume = 1f;
+    [SerializeField] private float driftVolume = 1f;
+    [SerializeField] private float driftSoundMinimumSpeedKph = 100f;
+    [SerializeField] private float driftSoundCooldownSeconds = 0.65f;
+
     private readonly List<WheelData> wheels = new List<WheelData>();
     private Rigidbody carBody;
+    private AudioSource gameplayAudioSource;
     private Transform modelHolder;
     private float steeringInput;
     private float driveInput;
     private bool handbrakeInput;
     private float elapsedTime;
+    private bool raceStarted;
     private bool raceFinished;
     private bool raceWon;
     private float collisionRecoveryRemaining;
     private float collisionDriveScale = 1f;
+    private float lastDriftSoundTime = -999f;
     private GUIStyle hudStyle;
     private GUIStyle resultStyle;
+    private GUIStyle startPromptStyle;
     private GUIStyle gaugeValueStyle;
     private GUIStyle gaugeUnitStyle;
     private GUIStyle gaugeCaptionStyle;
@@ -86,6 +100,7 @@ public sealed class PhysicsCarController : MonoBehaviour
             carBody = gameObject.AddComponent<Rigidbody>();
         }
         ConfigureRigidbody();
+        EnsureAudioSource();
         BuildImportedCar();
         BuildWheelPhysics();
         BuildChassisCollider();
@@ -98,7 +113,25 @@ public sealed class PhysicsCarController : MonoBehaviour
             return;
         }
 
+        if (WasStartPressed())
+        {
+            StartRace();
+        }
+
+        if (WasResetPressed())
+        {
+            ResetRace();
+            return;
+        }
+
+        if (!raceStarted)
+        {
+            ClearDrivingInput();
+            return;
+        }
+
         ReadInput();
+        HandleDriftSoundInput();
 
         if (!raceFinished)
         {
@@ -118,17 +151,18 @@ public sealed class PhysicsCarController : MonoBehaviour
                 raceWon = false;
             }
         }
-
-        if (WasResetPressed())
-        {
-            ResetRace();
-        }
     }
 
     private void FixedUpdate()
     {
         if (!Application.isPlaying || carBody == null || wheels.Count < 4)
         {
+            return;
+        }
+
+        if (!raceStarted)
+        {
+            HoldCarUntilStart();
             return;
         }
 
@@ -154,6 +188,21 @@ public sealed class PhysicsCarController : MonoBehaviour
         }
 
         UpdateWheelVisuals();
+    }
+
+    private void EnsureAudioSource()
+    {
+        gameplayAudioSource = GetComponent<AudioSource>();
+        if (gameplayAudioSource == null)
+        {
+            gameplayAudioSource = gameObject.AddComponent<AudioSource>();
+        }
+
+        gameplayAudioSource.playOnAwake = false;
+        gameplayAudioSource.spatialBlend = 0.35f;
+        gameplayAudioSource.rolloffMode = AudioRolloffMode.Linear;
+        gameplayAudioSource.minDistance = 8f;
+        gameplayAudioSource.maxDistance = 70f;
     }
 
     private void ConfigureRigidbody()
@@ -365,8 +414,11 @@ public sealed class PhysicsCarController : MonoBehaviour
         {
             chassis = gameObject.AddComponent<BoxCollider>();
         }
-        chassis.center = new Vector3(0f, 0.08f, 0f);
-        chassis.size = new Vector3(1.92f, 1.22f, 4.5f);
+        chassis.center = new Vector3(0f, 0.02f, 0f);
+        chassis.size = new Vector3(
+            Mathf.Clamp(displayedCarLength * 0.36f, 1.62f, 1.78f),
+            1.05f,
+            Mathf.Clamp(displayedCarLength * 0.88f, 3.8f, 4.25f));
         chassis.isTrigger = false;
 
         // Keep the authored WheelColliders, but remove unpredictable imported
@@ -419,6 +471,72 @@ public sealed class PhysicsCarController : MonoBehaviour
             collisionDriveScale,
             1f,
             recoveryRate * Time.fixedDeltaTime);
+    }
+
+    private void StartRace()
+    {
+        if (raceStarted)
+        {
+            return;
+        }
+
+        raceStarted = true;
+        elapsedTime = 0f;
+        raceFinished = false;
+        raceWon = false;
+        PlayOneShot(carStartSound, carStartVolume);
+        PlayOneShot(carHornSound, hornVolume);
+        carBody.WakeUp();
+    }
+
+    private void HandleDriftSoundInput()
+    {
+        if (!WasDriftSoundPressed()
+            || SpeedKph <= driftSoundMinimumSpeedKph
+            || Time.time - lastDriftSoundTime < driftSoundCooldownSeconds)
+        {
+            return;
+        }
+
+        PlayOneShot(driftSound, driftVolume);
+        lastDriftSoundTime = Time.time;
+    }
+
+    private void PlayOneShot(AudioClip clip, float volume)
+    {
+        if (clip == null)
+        {
+            return;
+        }
+
+        if (gameplayAudioSource == null)
+        {
+            EnsureAudioSource();
+        }
+
+        gameplayAudioSource.PlayOneShot(clip, Mathf.Clamp01(volume));
+    }
+
+    private void ClearDrivingInput()
+    {
+        steeringInput = 0f;
+        driveInput = 0f;
+        handbrakeInput = false;
+    }
+
+    private void HoldCarUntilStart()
+    {
+        ClearDrivingInput();
+        carBody.linearVelocity = Vector3.zero;
+        carBody.angularVelocity = Vector3.zero;
+
+        foreach (WheelData wheel in wheels)
+        {
+            wheel.Collider.motorTorque = 0f;
+            wheel.Collider.brakeTorque = maximumBrakeTorque;
+        }
+
+        carBody.Sleep();
     }
 
     private void ReadInput()
@@ -597,11 +715,26 @@ public sealed class PhysicsCarController : MonoBehaviour
         return Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame;
     }
 
+    private bool WasStartPressed()
+    {
+        return Keyboard.current != null
+               && (Keyboard.current.enterKey.wasPressedThisFrame
+                   || Keyboard.current.numpadEnterKey.wasPressedThisFrame);
+    }
+
+    private bool WasDriftSoundPressed()
+    {
+        return Keyboard.current != null && Keyboard.current.spaceKey.wasPressedThisFrame;
+    }
+
     private void ResetRace()
     {
         elapsedTime = 0f;
+        raceStarted = false;
         raceFinished = false;
         raceWon = false;
+        lastDriftSoundTime = -999f;
+        ClearDrivingInput();
         ResetCarPose();
     }
 
@@ -622,6 +755,12 @@ public sealed class PhysicsCarController : MonoBehaviour
         }
 
         EnsureGuiStyles();
+        if (!raceStarted)
+        {
+            DrawStartPrompt();
+            return;
+        }
+
         float distance = Vector3.Distance(
             Flatten(transform.position),
             Flatten(ProceduralDrivingCity.FinishPosition));
@@ -653,6 +792,22 @@ public sealed class PhysicsCarController : MonoBehaviour
                 new Rect(Screen.width * 0.5f - 280f, Screen.height * 0.5f - 90f, 560f, 180f),
                 result + "\nPress R to restart",
                 resultStyle);
+        }
+    }
+
+    private void DrawStartPrompt()
+    {
+        float buttonWidth = Mathf.Clamp(Screen.width * 0.34f, 300f, 520f);
+        float buttonHeight = Mathf.Clamp(Screen.height * 0.095f, 62f, 86f);
+        Rect buttonRect = new Rect(
+            Screen.width * 0.5f - buttonWidth * 0.5f,
+            Screen.height * 0.5f - buttonHeight * 0.5f,
+            buttonWidth,
+            buttonHeight);
+
+        if (GUI.Button(buttonRect, "PRESS ENTER TO START", startPromptStyle))
+        {
+            StartRace();
         }
     }
 
@@ -784,6 +939,16 @@ public sealed class PhysicsCarController : MonoBehaviour
             fontStyle = FontStyle.Bold,
             alignment = TextAnchor.MiddleCenter,
             normal = { textColor = Color.white }
+        };
+        startPromptStyle = new GUIStyle(GUI.skin.button)
+        {
+            fontSize = 30,
+            fontStyle = FontStyle.Bold,
+            alignment = TextAnchor.MiddleCenter,
+            normal = { textColor = Color.white },
+            hover = { textColor = Color.white },
+            active = { textColor = new Color(0.08f, 1f, 0.82f, 1f) },
+            padding = new RectOffset(18, 18, 12, 12)
         };
         gaugeCaptionStyle = new GUIStyle(GUI.skin.label)
         {

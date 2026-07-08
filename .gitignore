@@ -9,6 +9,10 @@
 /[Mm]emoryCaptures/
 /[Rr]ecordings/
 
+# Unity scene recovery/autosave files
+/[Aa]ssets/_Recovery/
+/[Aa]ssets/_Recovery.meta
+
 # Auto-generated IDE and solution files
 *.csproj
 *.sln

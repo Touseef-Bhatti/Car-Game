@@ -28,14 +28,29 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     private const float RoadEndGap = 10f;
     private const float EndpointApproachLength = 100f;
     private const float EndpointBranchLength = 100f;
-    private const int CurrentRoadTopologyVersion = 2;
+    private const int CurrentRoadTopologyVersion = 6;
+    private const int CurrentCityLayoutVersion = 1;
     private const float ExistingCurveBranchProgress = 0.60f;
     private const float NewBranchStraightLength = 500f;
     private const float OppositeCurveStraightLength = 300f;
+    private const float FlyoverConnectionProgress = 0.82f;
+    private const float FlyoverSideExitOverlap = 0.65f;
     private const float FlyoverClearance = 14f;
+    private const float BuildingRoadEdgeBuffer = 7f;
+    private const float BuildingJunctionBuffer = 26f;
+    private const int RoadTextureSize = 2048;
+    private const float AsphaltTextureWorldScale = 8f;
+    private const float RoadBoundaryEdgeClearance = 0.9f;
+    private const float BoundaryRouteEndOpening = 18f;
+    private const float BoundaryJunctionOpening = 24f;
+    private const float Boundary005TotalLength = 700.8f;
+    private const int Boundary005PartCount = 5;
+    private const float Boundary005PartLength =
+        Boundary005TotalLength / Boundary005PartCount;
 
     [SerializeField] private int mapSeed = 74026;
     [SerializeField, HideInInspector] private int generatedRoadTopologyVersion;
+    [SerializeField, HideInInspector] private int generatedCityLayoutVersion;
     [Header("Editable road generation")]
     [SerializeField, Min(1f)] private float mainRoadWidth = 14f;
     [SerializeField, Min(0.1f)] private float roadWidthMultiplier = 1.35f;
@@ -54,7 +69,10 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     [SerializeField] private Material[] skyboxes;
 
     private readonly List<Material> generatedMaterials = new List<Material>();
+    private readonly List<Texture2D> generatedTextures = new List<Texture2D>();
     private readonly List<Vector3[]> generatedMainRoutes = new List<Vector3[]>();
+    private readonly List<RoadClearanceRoute> generatedRoadClearanceRoutes =
+        new List<RoadClearanceRoute>();
     private readonly List<Vector3> generatedIntersectionPoints = new List<Vector3>();
     private Transform generatedRoot;
     private int manualBoundarySequence;
@@ -63,6 +81,9 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
 
     private Material asphalt;
     private Material fadedAsphalt;
+    private Material asphaltPatch;
+    private Material roadCrack;
+    private Material shoulderDust;
     private Material roadWhite;
     private Material roadYellow;
     private Material concrete;
@@ -70,6 +91,18 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     private Material startGreen;
     private Material finishRed;
     private Material darkGlass;
+
+    private struct RoadClearanceRoute
+    {
+        public readonly Vector3[] Points;
+        public readonly float HalfWidth;
+
+        public RoadClearanceRoute(Vector3[] points, float halfWidth)
+        {
+            Points = points;
+            HalfWidth = halfWidth;
+        }
+    }
 
     private void OnEnable()
     {
@@ -102,6 +135,13 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
                 DestroyGeneratedCity();
                 DestroyManualRoadSafetyBoundaries();
                 generatedRoadTopologyVersion = CurrentRoadTopologyVersion;
+                RebuildCity();
+                return;
+            }
+            if (generatedCityLayoutVersion != CurrentCityLayoutVersion)
+            {
+                DestroyGeneratedCity();
+                generatedCityLayoutVersion = CurrentCityLayoutVersion;
                 RebuildCity();
                 return;
             }
@@ -144,8 +184,10 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         DestroyGeneratedCity();
         DestroyMaterials();
         generatedMainRoutes.Clear();
+        generatedRoadClearanceRoutes.Clear();
         generatedIntersectionPoints.Clear();
         generatedRoadTopologyVersion = CurrentRoadTopologyVersion;
+        generatedCityLayoutVersion = CurrentCityLayoutVersion;
         ChooseRandomFinish();
         CreateMaterials();
 
@@ -192,15 +234,21 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         Vector3 curvedRoadEntry = StartPosition + forward * curvedRoadEntryDistance;
         Vector3 curvedRoadExit =
             curvedRoadEntry + forward * curvedRoadLengthAlongMain;
+        float rightSideSpacing =
+            Mathf.Max(210f, Mathf.Abs(curvedRoadSideOffset) + 70f);
         Vector3 rightSideStraightStart =
-            curvedRoadExit + forward * 180f + right * 150f;
-        Vector3 flyoverConnection =
-            rightSideStraightStart + forward * (OppositeCurveStraightLength * 0.62f);
+            curvedRoadExit + forward * 210f + right * rightSideSpacing;
+        Vector3 flyoverRoadAnchor =
+            rightSideStraightStart
+            + forward * (OppositeCurveStraightLength * FlyoverConnectionProgress);
         Vector3 rightSideStraightEnd =
             rightSideStraightStart + forward * OppositeCurveStraightLength;
         Vector3 oppositeCurveRejoin =
             curvedRoadExit
-            + forward * (180f + OppositeCurveStraightLength + 320f);
+            + forward * (230f + OppositeCurveStraightLength + 360f);
+        Vector3 flyoverSideExit =
+            flyoverRoadAnchor
+            + left * (mainRoadWidth * roadWidthMultiplier - FlyoverSideExitOverlap);
         Vector3[] startToFinishRoad =
         {
             StartPosition,
@@ -227,28 +275,28 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
 
         Vector3[] outwardCurve = SampleCubicBezier(
             curvedRoadExit,
-            curvedRoadExit + forward * 90f,
-            rightSideStraightStart - forward * 90f,
+            curvedRoadExit + forward * 125f + right * 22f,
+            rightSideStraightStart - forward * 125f - right * 16f,
             rightSideStraightStart,
-            8);
+            14);
         Vector3[] oppositeCurve = SampleCubicBezier(
             rightSideStraightEnd,
-            rightSideStraightEnd + forward * 110f,
-            oppositeCurveRejoin - forward * 140f + right * 48f,
+            rightSideStraightEnd + forward * 140f + right * 26f,
+            oppositeCurveRejoin - forward * 175f + right * 72f,
             oppositeCurveRejoin,
-            12);
+            18);
         Vector3[] rightSideExtension = CombinePaths(
             outwardCurve,
             new[]
             {
                 rightSideStraightStart,
-                flyoverConnection,
+                flyoverRoadAnchor,
                 rightSideStraightEnd
             },
             oppositeCurve);
         int flyoverConnectionIndex = FindClosestPointIndex(
             rightSideExtension,
-            flyoverConnection);
+            flyoverRoadAnchor);
         Vector3[] branchStraight =
         {
             branchJunction,
@@ -257,7 +305,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         Vector3[] flyover = BuildFlyoverPath(
             branchStraightEnd,
             branchDirection,
-            flyoverConnection,
+            flyoverSideExit,
             forward);
         Vector3[] flyoverRoute = CombinePaths(branchStraight, flyover);
 
@@ -297,7 +345,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         generatedIntersectionPoints.Add(curvedRoadEntry);
         generatedIntersectionPoints.Add(curvedRoadExit);
         generatedIntersectionPoints.Add(branchJunction);
-        generatedIntersectionPoints.Add(flyoverConnection);
+        generatedIntersectionPoints.Add(flyoverRoadAnchor);
         generatedIntersectionPoints.Add(oppositeCurveRejoin);
     }
 
@@ -307,11 +355,16 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         Vector3 forward,
         Vector3 side)
     {
-        const int segmentCount = 16;
+        const int segmentCount = 24;
+        float signedSideOffset =
+            Mathf.Sign(Mathf.Approximately(curvedRoadSideOffset, 0f)
+                ? 1f
+                : curvedRoadSideOffset)
+            * Mathf.Max(Mathf.Abs(curvedRoadSideOffset), 165f);
         Vector3 firstControl =
-            entry + forward * 105f + side * curvedRoadSideOffset;
+            entry + forward * 125f + side * signedSideOffset;
         Vector3 secondControl =
-            exit - forward * 105f + side * curvedRoadSideOffset;
+            exit - forward * 125f + side * signedSideOffset;
         var points = new Vector3[segmentCount + 1];
 
         for (int i = 0; i <= segmentCount; i++)
@@ -436,10 +489,10 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     {
         Vector3[] horizontalPath = SampleCubicBezier(
             start,
-            start + startDirection.normalized * 115f,
-            connection - connectionDirection.normalized * 115f,
+            start + startDirection.normalized * 155f,
+            connection - connectionDirection.normalized * 165f,
             connection,
-            16);
+            22);
         for (int i = 0; i < horizontalPath.Length; i++)
         {
             float progress = i / (float)(horizontalPath.Length - 1);
@@ -1122,6 +1175,23 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             Mathf.Clamp(point.z, -2400f, 2400f));
     }
 
+    private void AddRoadClearanceRoute(Vector3[] points, float halfWidth)
+    {
+        if (points == null || points.Length < 2)
+        {
+            return;
+        }
+
+        generatedRoadClearanceRoutes.Add(
+            new RoadClearanceRoute(points, Mathf.Max(halfWidth, 1f)));
+    }
+
+    private float DefaultRoadHalfWidth()
+    {
+        return mainRoadWidth * roadWidthMultiplier * 0.5f
+               + roadBoundaryWidth;
+    }
+
     private void CreateUndividedRoad(
         string roadName,
         Vector3[] points,
@@ -1130,6 +1200,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         HashSet<int> openBoundaryAtPointIndices = null)
     {
         width *= roadWidthMultiplier;
+        AddRoadClearanceRoute(points, width * 0.5f + roadBoundaryWidth);
         Transform road = CreateGroup(roadName, parent);
 
         for (int i = 0; i < points.Length - 1; i++)
@@ -1137,6 +1208,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             Vector3 start = points[i];
             Vector3 end = points[i + 1];
             CreateRoadSegment(start, end, width, asphalt, road);
+            CreateRoadSurfaceWear(start, end, width, i, road, false);
             CreateEdgeLines(start, end, width, road);
             CreateRoadBoundaries(
                 start,
@@ -1146,12 +1218,12 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
                 i == 0
                     || (openBoundaryAtPointIndices != null
                         && openBoundaryAtPointIndices.Contains(i))
-                    ? 12f
+                    ? GetBoundaryOpening(i == 0)
                     : 0f,
                 i == points.Length - 2
                     || (openBoundaryAtPointIndices != null
                         && openBoundaryAtPointIndices.Contains(i + 1))
-                    ? 12f
+                    ? GetBoundaryOpening(i == points.Length - 2)
                     : 0f);
             CreateDashedLine(start, end, 0f, roadYellow, road, 8f, 18f);
             if (i % 8 == 4)
@@ -1168,6 +1240,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         Transform parent)
     {
         width *= roadWidthMultiplier;
+        AddRoadClearanceRoute(points, width * 0.5f + roadBoundaryWidth);
         Transform road = CreateGroup(roadName, parent);
 
         for (int i = 0; i < points.Length - 1; i++)
@@ -1175,14 +1248,15 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             Vector3 start = points[i];
             Vector3 end = points[i + 1];
             CreateElevatedRoadSegment(start, end, width, road);
+            CreateRoadSurfaceWear(start, end, width, i, road, false);
             CreateElevatedRoadLines(start, end, width, road);
             CreateElevatedRoadBoundaries(
                 start,
                 end,
                 width,
                 road,
-                i == 0 ? 12f : 0f,
-                i == points.Length - 2 ? 12f : 0f);
+                i == 0 ? BoundaryRouteEndOpening : 0f,
+                i == points.Length - 2 ? BoundaryRouteEndOpening : 0f);
 
             if (i > 0 && i < points.Length - 2 && i % 2 == 0)
             {
@@ -1209,6 +1283,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             true);
         segment.transform.rotation =
             Quaternion.LookRotation(delta.normalized, Vector3.up);
+        ApplyRoadTextureTiling(segment, width, delta.magnitude);
     }
 
     private void CreateElevatedRoadLines(
@@ -1278,7 +1353,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         Vector3 direction = (end - start).normalized;
         Vector3 left =
             new Vector3(-direction.z, 0f, direction.x).normalized;
-        float offset = width * 0.5f + roadBoundaryWidth * 0.25f;
+        float offset = GetRoadBoundaryOffset(width);
         CreateElevatedRoadBoundary(
             start + left * offset,
             end + left * offset,
@@ -1356,6 +1431,7 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         const float medianWidth = 4.5f;
         const float carriagewayOffset = 9.5f;
         const float outsideEdgeOffset = 16.75f;
+        AddRoadClearanceRoute(points, outsideEdgeOffset + roadBoundaryWidth);
         Transform road = CreateGroup(roadName, parent);
 
         for (int i = 0; i < points.Length - 1; i++)
@@ -1398,8 +1474,9 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
 
             CreateSolidLine(start + left * 16.2f, end + left * 16.2f, roadWhite, road);
             CreateSolidLine(start - left * 16.2f, end - left * 16.2f, roadWhite, road);
-            float startOpening = i == 0 ? 12f : 0f;
-            float endOpening = i == points.Length - 2 ? 12f : 0f;
+            float startOpening = i == 0 ? BoundaryRouteEndOpening : 0f;
+            float endOpening =
+                i == points.Length - 2 ? BoundaryRouteEndOpening : 0f;
             CreateRoadBoundary(
                 start + left * outsideEdgeOffset,
                 end + left * outsideEdgeOffset,
@@ -1432,18 +1509,20 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     private void CreateShortcutRoad(string roadName, Vector3[] points, Transform parent)
     {
         const float shortcutWidth = 10.8f;
+        AddRoadClearanceRoute(points, shortcutWidth * 0.5f + roadBoundaryWidth);
         Transform road = CreateGroup(roadName, parent);
         for (int i = 0; i < points.Length - 1; i++)
         {
             CreateRoadSegment(points[i], points[i + 1], shortcutWidth, fadedAsphalt, road);
+            CreateRoadSurfaceWear(points[i], points[i + 1], shortcutWidth, i, road, true);
             CreateEdgeLines(points[i], points[i + 1], shortcutWidth, roadWhite, road, 0.15f);
             CreateRoadBoundaries(
                 points[i],
                 points[i + 1],
                 shortcutWidth,
                 road,
-                i == 0 ? 12f : 0f,
-                i == points.Length - 2 ? 12f : 0f);
+                i == 0 ? BoundaryRouteEndOpening : 0f,
+                i == points.Length - 2 ? BoundaryRouteEndOpening : 0f);
         }
     }
 
@@ -1457,9 +1536,21 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     {
         Vector3 direction = (end - start).normalized;
         Vector3 left = new Vector3(-direction.z, 0f, direction.x);
-        float offset = roadWidth * 0.5f + roadBoundaryWidth * 0.25f;
+        float offset = GetRoadBoundaryOffset(roadWidth);
         CreateRoadBoundary(start + left * offset, end + left * offset, parent, startOpening, endOpening);
         CreateRoadBoundary(start - left * offset, end - left * offset, parent, startOpening, endOpening);
+    }
+
+    private float GetRoadBoundaryOffset(float roadWidth)
+    {
+        return roadWidth * 0.5f
+               + roadBoundaryWidth * 0.5f
+               + RoadBoundaryEdgeClearance;
+    }
+
+    private static float GetBoundaryOpening(bool routeEnd)
+    {
+        return routeEnd ? BoundaryRouteEndOpening : BoundaryJunctionOpening;
     }
 
     private void CreateRoadBoundary(
@@ -1513,16 +1604,24 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
                 roadBoundaryHeight,
                 boundaryNumber == 3
                     ? 366.7999f
-                    : boundaryNumber == 6
+                    : boundaryNumber == 5
+                        ? Boundary005PartLength
+                        : boundaryNumber == 6
                         ? 700.8f
                         : boundaryNumber == 88
                             ? 300.8f
-                            : delta.magnitude + 0.8f),
+                            : boundaryNumber == 128
+                                ? 304.8f
+                                : delta.magnitude + 0.8f),
             roadBoundary,
             manualRoot,
             true);
         boundary.transform.rotation =
             Quaternion.LookRotation(delta.normalized, Vector3.up);
+        if (boundaryNumber == 5)
+        {
+            EnsureBoundary005Split(manualRoot);
+        }
     }
 
     private void CreateRoadEndClosure(
@@ -1618,6 +1717,134 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         }
     }
 
+    private void CreateRoadSurfaceWear(
+        Vector3 start,
+        Vector3 end,
+        float roadWidth,
+        int detailIndex,
+        Transform parent,
+        bool shortcutRoad)
+    {
+        Vector3 delta = end - start;
+        float length = delta.magnitude;
+        if (length < 12f)
+        {
+            return;
+        }
+
+        Vector3 direction = delta.normalized;
+        Vector3 horizontalDirection = new Vector3(delta.x, 0f, delta.z);
+        if (horizontalDirection.sqrMagnitude < 0.001f)
+        {
+            horizontalDirection = Vector3.forward;
+        }
+        horizontalDirection.Normalize();
+        Vector3 left = new Vector3(-horizontalDirection.z, 0f, horizontalDirection.x);
+        bool elevated = Mathf.Max(start.y, end.y) > 1f;
+        int seed = Mathf.Abs(
+            Mathf.RoundToInt(start.x * 13.7f + start.z * 19.1f
+                             + end.x * 7.3f + end.z * 5.9f))
+                   + mapSeed
+                   + detailIndex * 97;
+        var random = new System.Random(seed);
+
+        if (!elevated && shoulderDust != null)
+        {
+            for (int side = -1; side <= 1; side += 2)
+            {
+                Vector3 shoulderCentre =
+                    (start + end) * 0.5f
+                    + left * side * (roadWidth * 0.5f + 0.72f)
+                    + Vector3.up * (RoadY + 0.171f);
+                CreateRoadDetailCube(
+                    "Dusty Asphalt Shoulder",
+                    shoulderCentre,
+                    direction,
+                    new Vector3(1.3f, 0.018f, length * 0.96f),
+                    shoulderDust,
+                    parent,
+                    0f);
+            }
+        }
+
+        int patchCount = shortcutRoad ? 3 : 2;
+        for (int i = 0; i < patchCount; i++)
+        {
+            float progress = (i + 1f) / (patchCount + 1f);
+            progress += ((float)random.NextDouble() - 0.5f) * 0.12f;
+            float lateral =
+                ((float)random.NextDouble() - 0.5f) * roadWidth * 0.48f;
+            Vector3 basePoint = Vector3.Lerp(start, end, Mathf.Clamp01(progress));
+            Vector3 centre =
+                basePoint
+                + left * lateral
+                + Vector3.up * (RoadY + 0.19f);
+            CreateRoadDetailCube(
+                "Irregular Asphalt Patch",
+                centre,
+                direction,
+                new Vector3(
+                    2.2f + (float)random.NextDouble() * 2.8f,
+                    0.02f,
+                    5f + (float)random.NextDouble() * 8f),
+                asphaltPatch,
+                parent,
+                ((float)random.NextDouble() - 0.5f) * 22f);
+        }
+
+        int crackCount = shortcutRoad ? 4 : 3;
+        for (int i = 0; i < crackCount; i++)
+        {
+            float progress = (i + 0.55f) / crackCount;
+            progress += ((float)random.NextDouble() - 0.5f) * 0.1f;
+            float lateral =
+                ((float)random.NextDouble() - 0.5f) * roadWidth * 0.55f;
+            Vector3 basePoint = Vector3.Lerp(start, end, Mathf.Clamp01(progress));
+            Vector3 centre =
+                basePoint
+                + left * lateral
+                + Vector3.up * (RoadY + 0.205f);
+            CreateRoadDetailCube(
+                "Fine Road Crack",
+                centre,
+                direction,
+                new Vector3(
+                    0.12f,
+                    0.018f,
+                    2.4f + (float)random.NextDouble() * 4.4f),
+                roadCrack,
+                parent,
+                58f + ((float)random.NextDouble() - 0.5f) * 44f);
+        }
+    }
+
+    private static GameObject CreateRoadDetailCube(
+        string objectName,
+        Vector3 centre,
+        Vector3 direction,
+        Vector3 scale,
+        Material material,
+        Transform parent,
+        float yawOffsetDegrees)
+    {
+        if (material == null)
+        {
+            return null;
+        }
+
+        GameObject detail = CreateCube(
+            objectName,
+            centre,
+            scale,
+            material,
+            parent,
+            false);
+        detail.transform.rotation =
+            Quaternion.LookRotation(direction.normalized, Vector3.up)
+            * Quaternion.Euler(0f, yawOffsetDegrees, 0f);
+        return detail;
+    }
+
     private static void PlaceConstructionModel(
         GameObject prefab,
         string objectName,
@@ -1675,6 +1902,42 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             parent,
             true);
         segment.transform.rotation = Quaternion.LookRotation(delta.normalized, Vector3.up);
+        ApplyRoadTextureTiling(segment, width, length);
+    }
+
+    private static void ApplyRoadTextureTiling(
+        GameObject segment,
+        float roadWidth,
+        float roadLength)
+    {
+        if (segment == null)
+        {
+            return;
+        }
+
+        Renderer renderer = segment.GetComponent<Renderer>();
+        if (renderer == null || renderer.sharedMaterial == null)
+        {
+            return;
+        }
+
+        var propertyBlock = new MaterialPropertyBlock();
+        renderer.GetPropertyBlock(propertyBlock);
+        propertyBlock.SetVector(
+            "_BaseMap_ST",
+            new Vector4(
+                Mathf.Max(1f, roadWidth / AsphaltTextureWorldScale),
+                Mathf.Max(1f, roadLength / AsphaltTextureWorldScale),
+                0f,
+                0f));
+        propertyBlock.SetVector(
+            "_MainTex_ST",
+            new Vector4(
+                Mathf.Max(1f, roadWidth / AsphaltTextureWorldScale),
+                Mathf.Max(1f, roadLength / AsphaltTextureWorldScale),
+                0f,
+                0f));
+        renderer.SetPropertyBlock(propertyBlock);
     }
 
     private void CreateEdgeLines(
@@ -1797,23 +2060,35 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         for (int i = 0; i < generatedIntersectionPoints.Count; i++)
         {
             Vector3 position = generatedIntersectionPoints[i] + Vector3.up * (RoadY + 0.08f);
-            CreateCube(
+            Vector3 direction = GetNearestRoadDirection(generatedIntersectionPoints[i]);
+            Vector3 left = new Vector3(-direction.z, 0f, direction.x);
+            GameObject pad = CreateCube(
                 "Intersection " + (i + 1),
                 position,
-                new Vector3(32f, 0.10f, 32f),
+                new Vector3(38f, 0.10f, 38f),
                 asphalt,
                 parent,
                 true);
+            pad.transform.rotation = Quaternion.LookRotation(direction, Vector3.up);
+            ApplyRoadTextureTiling(pad, 38f, 38f);
 
-            for (int stripe = -2; stripe <= 2; stripe++)
+            for (int side = -1; side <= 1; side += 2)
             {
-                CreateCube(
-                    "Crosswalk Stripe",
-                    position + new Vector3(stripe * 2.4f, 0.07f, 8f),
-                    new Vector3(1.1f, 0.025f, 4f),
-                    roadWhite,
-                    parent,
-                false);
+                for (int stripe = -2; stripe <= 2; stripe++)
+                {
+                    GameObject crosswalkStripe = CreateCube(
+                        "Crosswalk Stripe",
+                        position
+                        + direction * side * 9.2f
+                        + left * stripe * 2.4f
+                        + Vector3.up * 0.07f,
+                        new Vector3(1.1f, 0.025f, 4f),
+                        roadWhite,
+                        parent,
+                        false);
+                    crosswalkStripe.transform.rotation =
+                        Quaternion.LookRotation(direction, Vector3.up);
+                }
             }
         }
 
@@ -1823,6 +2098,35 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
                 generatedIntersectionPoints[0],
                 parent);
         }
+    }
+
+    private Vector3 GetNearestRoadDirection(Vector3 point)
+    {
+        float bestDistance = float.MaxValue;
+        Vector3 bestDirection = GetRaceDirection();
+        for (int routeIndex = 0; routeIndex < generatedMainRoutes.Count; routeIndex++)
+        {
+            Vector3[] route = generatedMainRoutes[routeIndex];
+            for (int segmentIndex = 0; segmentIndex < route.Length - 1; segmentIndex++)
+            {
+                float distance = DistancePointToSegmentXZ(
+                    point,
+                    route[segmentIndex],
+                    route[segmentIndex + 1]);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    Vector3 direction =
+                        route[segmentIndex + 1] - route[segmentIndex];
+                    direction.y = 0f;
+                    if (direction.sqrMagnitude > 0.001f)
+                    {
+                        bestDirection = direction.normalized;
+                    }
+                }
+            }
+        }
+        return bestDirection;
     }
 
     private void EnsureIntersectionOneRoadClosedBoard()
@@ -2239,7 +2543,10 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             float buildingRadius =
                 Mathf.Sqrt(width * width + depth * depth) * 0.5f;
             float roadSetback =
-                30f + depth * 0.5f + (designIndex % 3) * 7f;
+                DefaultRoadHalfWidth()
+                + depth * 0.5f
+                + 12f
+                + (designIndex % 3) * 8f;
 
             Vector3 roadPoint = GetPointAtProgress(generatedMainRoutes[routeIndex], progress);
             Vector3 roadDirection = GetDirectionAtProgress(generatedMainRoutes[routeIndex], progress);
@@ -2313,18 +2620,22 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         Vector3 bestPosition =
             ClampBuildingToMap(roadPoint + roadSide * preferredSide * initialSetback);
         float bestClearanceScore = float.MinValue;
-        float requiredRoadClearance = 18f + buildingDepth * 0.5f;
+        float requiredRoadClearance =
+            Mathf.Max(buildingDepth * 0.5f + BuildingRoadEdgeBuffer,
+                buildingRadius + BuildingRoadEdgeBuffer);
+        float requiredJunctionClearance =
+            buildingRadius + DefaultRoadHalfWidth() + BuildingJunctionBuffer;
 
-        for (int attempt = 0; attempt < 28; attempt++)
+        for (int attempt = 0; attempt < 44; attempt++)
         {
             float side = attempt % 2 == 0 ? preferredSide : -preferredSide;
             int searchRing = attempt / 4;
-            float setback = initialSetback + searchRing * 13f;
+            float setback = initialSetback + searchRing * 16f;
             int longitudinalStep = attempt % 4;
             float longitudinalOffset = longitudinalStep == 0
                 ? 0f
                 : (longitudinalStep % 2 == 0 ? -1f : 1f)
-                    * (36f + searchRing * 11f);
+                    * (42f + searchRing * 14f);
             Vector3 candidate = ClampBuildingToMap(
                 roadPoint
                 + roadDirection * longitudinalOffset
@@ -2346,13 +2657,15 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             float junctionClearance = DistanceToNearestIntersection(candidate);
             if (!overlapsBuilding
                 && roadClearance >= requiredRoadClearance
-                && junctionClearance >= 46f)
+                && junctionClearance >= requiredJunctionClearance)
             {
                 return candidate;
             }
 
             float clearanceScore =
-                Mathf.Min(roadClearance - requiredRoadClearance, junctionClearance - 46f)
+                Mathf.Min(
+                    roadClearance - requiredRoadClearance,
+                    junctionClearance - requiredJunctionClearance)
                 - (overlapsBuilding ? 1000f : 0f);
             if (clearanceScore > bestClearanceScore)
             {
@@ -2367,13 +2680,37 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
     private float DistanceToRoadNetwork(Vector3 position)
     {
         float nearestDistance = float.MaxValue;
+        if (generatedRoadClearanceRoutes.Count > 0)
+        {
+            for (int routeIndex = 0;
+                 routeIndex < generatedRoadClearanceRoutes.Count;
+                 routeIndex++)
+            {
+                RoadClearanceRoute route =
+                    generatedRoadClearanceRoutes[routeIndex];
+                for (int i = 0; i < route.Points.Length - 1; i++)
+                {
+                    float edgeDistance =
+                        DistancePointToSegmentXZ(
+                            position,
+                            route.Points[i],
+                            route.Points[i + 1])
+                        - route.HalfWidth;
+                    nearestDistance = Mathf.Min(nearestDistance, edgeDistance);
+                }
+            }
+
+            return nearestDistance;
+        }
+
         foreach (Vector3[] route in generatedMainRoutes)
         {
             for (int i = 0; i < route.Length - 1; i++)
             {
-                nearestDistance = Mathf.Min(
-                    nearestDistance,
-                    DistancePointToSegmentXZ(position, route[i], route[i + 1]));
+                float edgeDistance =
+                    DistancePointToSegmentXZ(position, route[i], route[i + 1])
+                    - DefaultRoadHalfWidth();
+                nearestDistance = Mathf.Min(nearestDistance, edgeDistance);
             }
         }
         return nearestDistance;
@@ -2612,8 +2949,33 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
 
     private void CreateMaterials()
     {
-        asphalt = CreateMaterial("Road Asphalt", new Color(0.075f, 0.08f, 0.085f), 0.08f);
-        fadedAsphalt = CreateMaterial("Faded Shortcut Asphalt", new Color(0.15f, 0.14f, 0.12f), 0.02f);
+        Texture2D asphaltTexture = CreateAsphaltAlbedoTexture(
+            "2K Procedural Road Asphalt",
+            new Color32(24, 25, 25, 255),
+            new Color32(58, 59, 57, 255),
+            0.09f);
+        Texture2D asphaltNormal = CreateAsphaltNormalTexture(
+            "2K Procedural Road Asphalt Normal",
+            asphaltTexture,
+            3.8f);
+
+        Texture2D fadedTexture = CreateAsphaltAlbedoTexture(
+            "2K Weathered Shortcut Asphalt",
+            new Color32(42, 39, 35, 255),
+            new Color32(83, 79, 69, 255),
+            0.18f);
+        Texture2D fadedNormal = CreateAsphaltNormalTexture(
+            "2K Weathered Shortcut Asphalt Normal",
+            fadedTexture,
+            3.1f);
+
+        asphalt = CreateMaterial("Road Asphalt 2K", new Color(0.78f, 0.79f, 0.76f), 0.18f);
+        ApplyRoadPbrTextures(asphalt, asphaltTexture, asphaltNormal, 0.42f);
+        fadedAsphalt = CreateMaterial("Faded Shortcut Asphalt 2K", new Color(0.82f, 0.78f, 0.68f), 0.08f);
+        ApplyRoadPbrTextures(fadedAsphalt, fadedTexture, fadedNormal, 0.32f);
+        asphaltPatch = CreateMaterial("Dark Asphalt Repair Patches", new Color(0.032f, 0.034f, 0.034f), 0.06f);
+        roadCrack = CreateMaterial("Fine Black Road Cracks", new Color(0.012f, 0.011f, 0.01f), 0.01f);
+        shoulderDust = CreateMaterial("Dusty Road Shoulder", new Color(0.24f, 0.225f, 0.19f), 0.02f);
         roadWhite = CreateMaterial("Road White", new Color(0.92f, 0.92f, 0.86f), 0.2f);
         roadYellow = CreateMaterial("Road Centre Yellow", new Color(0.95f, 0.68f, 0.08f), 0.2f);
         concrete = CreateMaterial("Median Concrete", new Color(0.34f, 0.35f, 0.34f), 0.05f);
@@ -2621,6 +2983,181 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         startGreen = CreateMaterial("Start Green", new Color(0.05f, 0.72f, 0.18f), 0.15f);
         finishRed = CreateMaterial("Finish Red", new Color(0.85f, 0.06f, 0.04f), 0.15f);
         darkGlass = CreateMaterial("Dark Building Glass", new Color(0.035f, 0.13f, 0.19f), 0.82f);
+    }
+
+    private Texture2D CreateAsphaltAlbedoTexture(
+        string textureName,
+        Color32 lowColour,
+        Color32 highColour,
+        float warmDust)
+    {
+        var texture = new Texture2D(
+            RoadTextureSize,
+            RoadTextureSize,
+            TextureFormat.RGBA32,
+            true)
+        {
+            name = textureName,
+            wrapMode = TextureWrapMode.Repeat,
+            filterMode = FilterMode.Trilinear,
+            anisoLevel = 8
+        };
+        var pixels = new Color32[RoadTextureSize * RoadTextureSize];
+        int seed = mapSeed + textureName.GetHashCode();
+
+        for (int y = 0; y < RoadTextureSize; y++)
+        {
+            for (int x = 0; x < RoadTextureSize; x++)
+            {
+                float fineNoise =
+                    Mathf.PerlinNoise((x + seed) * 0.078f, (y - seed) * 0.078f);
+                float stoneNoise =
+                    Mathf.PerlinNoise((x - seed) * 0.021f, (y + seed) * 0.021f);
+                float longStreaks =
+                    Mathf.PerlinNoise((x + seed) * 0.006f, (y - seed) * 0.0018f);
+                float speckles = Hash01(x, y, seed);
+                float crackMask =
+                    Mathf.PerlinNoise((x + seed) * 0.034f, (y + seed) * 0.012f);
+
+                float blend =
+                    Mathf.Clamp01(
+                        fineNoise * 0.42f
+                        + stoneNoise * 0.34f
+                        + longStreaks * 0.18f
+                        + speckles * 0.06f);
+                Color colour = Color.Lerp((Color)lowColour, (Color)highColour, blend);
+
+                if (speckles > 0.965f)
+                {
+                    colour = Color.Lerp(colour, Color.white, 0.20f);
+                }
+                else if (speckles < 0.035f)
+                {
+                    colour = Color.Lerp(colour, Color.black, 0.25f);
+                }
+
+                if (crackMask > 0.69f && fineNoise < 0.38f)
+                {
+                    colour = Color.Lerp(colour, Color.black, 0.28f);
+                }
+
+                float dustBand =
+                    Mathf.Pow(Mathf.Abs((x / (float)RoadTextureSize) - 0.5f) * 2f, 3f);
+                colour = Color.Lerp(
+                    colour,
+                    new Color(0.38f, 0.34f, 0.27f),
+                    dustBand * warmDust);
+                pixels[y * RoadTextureSize + x] = colour;
+            }
+        }
+
+        texture.SetPixels32(pixels);
+        texture.Apply(true, false);
+        generatedTextures.Add(texture);
+        return texture;
+    }
+
+    private Texture2D CreateAsphaltNormalTexture(
+        string textureName,
+        Texture2D albedo,
+        float strength)
+    {
+        Color32[] source = albedo.GetPixels32();
+        var texture = new Texture2D(
+            RoadTextureSize,
+            RoadTextureSize,
+            TextureFormat.RGBA32,
+            true)
+        {
+            name = textureName,
+            wrapMode = TextureWrapMode.Repeat,
+            filterMode = FilterMode.Trilinear,
+            anisoLevel = 8
+        };
+        var normalPixels = new Color32[source.Length];
+
+        for (int y = 0; y < RoadTextureSize; y++)
+        {
+            int yUp = (y + 1) % RoadTextureSize;
+            int yDown = (y + RoadTextureSize - 1) % RoadTextureSize;
+            for (int x = 0; x < RoadTextureSize; x++)
+            {
+                int xRight = (x + 1) % RoadTextureSize;
+                int xLeft = (x + RoadTextureSize - 1) % RoadTextureSize;
+                float left = PixelIntensity(source[y * RoadTextureSize + xLeft]);
+                float right = PixelIntensity(source[y * RoadTextureSize + xRight]);
+                float down = PixelIntensity(source[yDown * RoadTextureSize + x]);
+                float up = PixelIntensity(source[yUp * RoadTextureSize + x]);
+
+                Vector3 normal = new Vector3(
+                    (left - right) * strength,
+                    (down - up) * strength,
+                    1f).normalized;
+                normalPixels[y * RoadTextureSize + x] = new Color32(
+                    (byte)Mathf.Clamp(Mathf.RoundToInt((normal.x * 0.5f + 0.5f) * 255f), 0, 255),
+                    (byte)Mathf.Clamp(Mathf.RoundToInt((normal.y * 0.5f + 0.5f) * 255f), 0, 255),
+                    (byte)Mathf.Clamp(Mathf.RoundToInt((normal.z * 0.5f + 0.5f) * 255f), 0, 255),
+                    255);
+            }
+        }
+
+        texture.SetPixels32(normalPixels);
+        texture.Apply(true, false);
+        generatedTextures.Add(texture);
+        return texture;
+    }
+
+    private static float PixelIntensity(Color32 pixel)
+    {
+        return (pixel.r + pixel.g + pixel.b) / 765f;
+    }
+
+    private static float Hash01(int x, int y, int seed)
+    {
+        unchecked
+        {
+            uint value =
+                (uint)x * 374761393u
+                + (uint)y * 668265263u
+                + (uint)seed * 2246822519u;
+            value = (value ^ (value >> 13)) * 1274126177u;
+            value ^= value >> 16;
+            return (value & 0x00FFFFFF) / 16777215f;
+        }
+    }
+
+    private static void ApplyRoadPbrTextures(
+        Material material,
+        Texture2D albedo,
+        Texture2D normal,
+        float normalScale)
+    {
+        if (material == null)
+        {
+            return;
+        }
+
+        if (material.HasProperty("_BaseMap"))
+        {
+            material.SetTexture("_BaseMap", albedo);
+        }
+        if (material.HasProperty("_MainTex"))
+        {
+            material.SetTexture("_MainTex", albedo);
+        }
+        if (material.HasProperty("_BumpMap"))
+        {
+            material.SetTexture("_BumpMap", normal);
+            material.EnableKeyword("_NORMALMAP");
+        }
+        if (material.HasProperty("_BumpScale"))
+        {
+            material.SetFloat("_BumpScale", normalScale);
+        }
+        if (material.HasProperty("_Metallic"))
+        {
+            material.SetFloat("_Metallic", 0f);
+        }
     }
 
     private Material CreateMaterial(string materialName, Color colour, float smoothness)
@@ -2685,6 +3222,8 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         }
 
         bool changed = false;
+        changed |= EnsureBoundary005Split(manualRoot);
+
         Transform boundary006 = manualRoot.Find("Road Safety Boundary 006");
         if (boundary006 != null
             && !Mathf.Approximately(boundary006.localScale.z, 700.8f))
@@ -2715,6 +3254,16 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             changed = true;
         }
 
+        Transform boundary128 = manualRoot.Find("Road Safety Boundary 128");
+        if (boundary128 != null
+            && !Mathf.Approximately(boundary128.localScale.z, 304.8f))
+        {
+            Vector3 scale = boundary128.localScale;
+            scale.z = 304.8f;
+            boundary128.localScale = scale;
+            changed = true;
+        }
+
         string[] deletedBoundaryNames =
         {
             "Road Safety Boundary 010",
@@ -2723,6 +3272,11 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             "Road Safety Boundary 042",
             "Road Safety Boundary 043",
             "Road Safety Boundary 045",
+            "Road Safety Boundary 047",
+            "Road Safety Boundary 049",
+            "Road Safety Boundary 059",
+            "Road Safety Boundary 061",
+            "Road Safety Boundary 005 Part 2"
 
         };
         for (int i = 0; i < deletedBoundaryNames.Length; i++)
@@ -2741,6 +3295,125 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             EditorSceneManager.MarkSceneDirty(gameObject.scene);
         }
 #endif
+    }
+
+    private bool EnsureBoundary005Split(Transform manualRoot)
+    {
+        Transform source = manualRoot.Find("Road Safety Boundary 005");
+        if (source == null)
+        {
+            return false;
+        }
+
+        bool changed = false;
+        Vector3 sourceScale = source.localScale;
+        if (!Mathf.Approximately(sourceScale.z, Boundary005PartLength))
+        {
+            sourceScale.z = Boundary005PartLength;
+            source.localScale = sourceScale;
+            changed = true;
+        }
+
+        Renderer sourceRenderer = source.GetComponent<Renderer>();
+        Material[] sourceMaterials = sourceRenderer != null
+            ? sourceRenderer.sharedMaterials
+            : null;
+        Vector3 centre = source.localPosition;
+        Quaternion rotation = source.localRotation;
+        Vector3 localForward = rotation * Vector3.forward;
+
+        for (int partIndex = 0; partIndex < Boundary005PartCount; partIndex++)
+        {
+            string partName = GetBoundary005PartName(partIndex);
+            Transform part = partIndex == 2
+                ? source
+                : manualRoot.Find(partName);
+            if (part == null)
+            {
+                GameObject partObject =
+                    GameObject.CreatePrimitive(PrimitiveType.Cube);
+                partObject.name = partName;
+                part = partObject.transform;
+                part.SetParent(manualRoot, false);
+                changed = true;
+            }
+
+            Vector3 expectedPosition =
+                centre
+                + localForward
+                * ((partIndex - 2) * Boundary005PartLength);
+            Vector3 expectedScale = sourceScale;
+            expectedScale.z = Boundary005PartLength;
+
+            if (part.localPosition != expectedPosition)
+            {
+                part.localPosition = expectedPosition;
+                changed = true;
+            }
+            if (part.localRotation != rotation)
+            {
+                part.localRotation = rotation;
+                changed = true;
+            }
+            if (part.localScale != expectedScale)
+            {
+                part.localScale = expectedScale;
+                changed = true;
+            }
+
+            Renderer partRenderer = part.GetComponent<Renderer>();
+            if (partRenderer != null
+                && sourceMaterials != null
+                && !MaterialsMatch(partRenderer.sharedMaterials, sourceMaterials))
+            {
+                partRenderer.sharedMaterials = sourceMaterials;
+                changed = true;
+            }
+
+            BoxCollider collider = part.GetComponent<BoxCollider>();
+            if (collider == null)
+            {
+                collider = part.gameObject.AddComponent<BoxCollider>();
+                changed = true;
+            }
+            if (collider.size != Vector3.one)
+            {
+                collider.size = Vector3.one;
+                changed = true;
+            }
+            if (collider.center != Vector3.zero)
+            {
+                collider.center = Vector3.zero;
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    private static string GetBoundary005PartName(int partIndex)
+    {
+        return partIndex == 2
+            ? "Road Safety Boundary 005"
+            : "Road Safety Boundary 005 Part " + (partIndex + 1);
+    }
+
+    private static bool MaterialsMatch(Material[] first, Material[] second)
+    {
+        if (first == null || second == null || first.Length != second.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < first.Length; i++)
+        {
+            if (first[i] != second[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void DestroyMaterials()
@@ -2770,6 +3443,12 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             }
         }
         generatedMaterials.Clear();
+
+        foreach (Texture2D texture in generatedTextures)
+        {
+            DestroyGeneratedObject(texture);
+        }
+        generatedTextures.Clear();
     }
 
     private void PreserveExistingRoadSafetyBoundaries()
@@ -2860,15 +3539,18 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
             StartPosition + forward * curvedRoadEntryDistance;
         Vector3 curvedRoadExit =
             curvedRoadEntry + forward * curvedRoadLengthAlongMain;
+        float rightSideSpacing =
+            Mathf.Max(210f, Mathf.Abs(curvedRoadSideOffset) + 70f);
         Vector3 rightSideStraightStart =
-            curvedRoadExit + forward * 180f + right * 150f;
-        Vector3 flyoverConnection =
-            rightSideStraightStart + forward * (OppositeCurveStraightLength * 0.62f);
+            curvedRoadExit + forward * 210f + right * rightSideSpacing;
+        Vector3 flyoverRoadAnchor =
+            rightSideStraightStart
+            + forward * (OppositeCurveStraightLength * FlyoverConnectionProgress);
         Vector3 rightSideStraightEnd =
             rightSideStraightStart + forward * OppositeCurveStraightLength;
         Vector3 oppositeCurveRejoin =
             curvedRoadExit
-            + forward * (180f + OppositeCurveStraightLength + 320f);
+            + forward * (230f + OppositeCurveStraightLength + 360f);
         Vector3[] mainRoad =
         {
             StartPosition,
@@ -2898,25 +3580,25 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
         Vector3[] rightSideExtension = CombinePaths(
             SampleCubicBezier(
                 curvedRoadExit,
-                curvedRoadExit + forward * 90f,
-                rightSideStraightStart - forward * 90f,
+                curvedRoadExit + forward * 125f + right * 22f,
+                rightSideStraightStart - forward * 125f - right * 16f,
                 rightSideStraightStart,
-                8),
+                14),
             new[]
             {
                 rightSideStraightStart,
-                flyoverConnection,
+                flyoverRoadAnchor,
                 rightSideStraightEnd
             },
             SampleCubicBezier(
                 rightSideStraightEnd,
-                rightSideStraightEnd + forward * 110f,
-                oppositeCurveRejoin - forward * 140f + right * 48f,
+                rightSideStraightEnd + forward * 140f + right * 26f,
+                oppositeCurveRejoin - forward * 175f + right * 72f,
                 oppositeCurveRejoin,
-                12));
+                18));
         int flyoverConnectionIndex = FindClosestPointIndex(
             rightSideExtension,
-            flyoverConnection);
+            flyoverRoadAnchor);
 
         CreateManualBoundariesAlongPath(
             mainRoad,
@@ -2957,12 +3639,12 @@ public sealed class ProceduralDrivingCity : MonoBehaviour
                 i == 0
                     || (openBoundaryAtPointIndices != null
                         && openBoundaryAtPointIndices.Contains(i))
-                    ? 12f
+                    ? GetBoundaryOpening(i == 0)
                     : 0f,
                 i == points.Length - 2
                     || (openBoundaryAtPointIndices != null
                         && openBoundaryAtPointIndices.Contains(i + 1))
-                    ? 12f
+                    ? GetBoundaryOpening(i == points.Length - 2)
                     : 0f);
         }
     }

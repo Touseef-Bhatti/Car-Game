@@ -541,12 +541,29 @@ public sealed class RickshawBotController : MonoBehaviour
             }
         }
 
-        bodyCollider.center = localBounds.center;
         Vector3 localSize = localBounds.size;
+        bool isLargeVehicle = assignedVehicleMass > 1000f;
+        Vector3 minimumSize = isLargeVehicle
+            ? new Vector3(1.45f, 1.05f, 3.45f)
+            : new Vector3(0.95f, 1.15f, 2.05f);
+        Vector3 maximumSize = isLargeVehicle
+            ? new Vector3(1.95f, 1.55f, 4.15f)
+            : new Vector3(1.35f, 1.65f, 2.75f);
+        Vector3 fittedSize = new Vector3(
+            Mathf.Clamp(Mathf.Abs(localSize.x) * 0.82f, minimumSize.x, maximumSize.x),
+            Mathf.Clamp(Mathf.Abs(localSize.y) * 0.86f, minimumSize.y, maximumSize.y),
+            Mathf.Clamp(Mathf.Abs(localSize.z) * 0.86f, minimumSize.z, maximumSize.z));
+        bodyCollider.center = new Vector3(
+            Mathf.Clamp(localBounds.center.x, -0.18f, 0.18f),
+            Mathf.Clamp(
+                localBounds.center.y,
+                fittedSize.y * 0.42f,
+                fittedSize.y * 0.62f),
+            Mathf.Clamp(localBounds.center.z, -0.25f, 0.25f));
         bodyCollider.size = new Vector3(
-            Mathf.Abs(localSize.x) * 0.92f,
-            Mathf.Abs(localSize.y) * 0.92f,
-            Mathf.Abs(localSize.z) * 0.95f);
+            fittedSize.x,
+            fittedSize.y,
+            fittedSize.z);
         groundClearance = Mathf.Max(
             0.08f,
             bodyCollider.size.y * 0.5f - bodyCollider.center.y + 0.1f);
